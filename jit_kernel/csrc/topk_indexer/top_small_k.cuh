@@ -23,8 +23,12 @@ constexpr int SMALL_K_MAX_L = 16384;
 
 // Fire-and-forget shared-memory increment
 __device__ __forceinline__ void small_k_hist_inc(int* slot) {
+#if defined(__HIP_PLATFORM_AMD__)
+  ::atomicAdd(slot, 1);  // no PTX on AMD; lowers to ds_add_u32
+#else
   const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(slot));
   asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(a), "r"(1) : "memory");
+#endif
 }
 
 // NOTE (yiakwy) : adapted from our **convert_to_monotonic_8bit** with an explicit [0, 255] clamp
@@ -58,7 +62,7 @@ __device__ __forceinline__ void small_k_warp_suffix_sum_256(const int* hist, int
   int x = lane_total;
 #pragma unroll
   for (int off = 1; off < WARP_SIZE; off <<= 1) {
-    const int t = __shfl_down_sync(0xffffffffu, x, off);
+    const int t = __shfl_down_sync(0xffffffffull, x, off);
     if (lane + off < WARP_SIZE) {
       x += t;
     }
