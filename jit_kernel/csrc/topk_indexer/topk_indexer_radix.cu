@@ -20,9 +20,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+
+#if defined(__HIP_PLATFORM_AMD__)
+#include "strix_halo/hip_compat.cuh"
+#else
+
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#endif // defined(__HIP_PLATFORM_AMD__)
+
 #include <optional>
 #include <stdexcept>
 
@@ -50,11 +58,28 @@
 #endif
 
 // enable cooperative blocks launch
+#if defined(__HIP_PLATFORM_AMD__)
+// hip_cooperative_groups.h is pulled in by hip_compat.cuh
+#else
 #include <cooperative_groups.h>
+#endif
 
 namespace cg = cooperative_groups;
 
+// Cluster DSMEM / cooperative launch do not exist on gfx1151
+#if defined(__HIP_PLATFORM_AMD__)
+
+#ifdef ENABLE_HOPPER
+#undef ENABLE_HOPPER
+#endif
+
+#define ENABLE_HOPPER 0
+
+#elif !defined(ENABLE_HOPPER)
+
 #define ENABLE_HOPPER 1
+
+#endif // defined(__HIP_PLATFORM_AMD__)
 
 #define USE_MONOLIC_RADIX 1
 
@@ -73,6 +98,21 @@ namespace cg = cooperative_groups;
 #ifndef SMs
 #define SMs 132
 #endif
+
+// The split factor must follow the real device as we are supporting more devices
+static inline int device_sm_count() {
+  static const int count = [] {
+    int device = 0;
+    int value = 0;
+    ::cudaGetDevice(&device);
+    if (::cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        value <= 0) {
+      value = 1;
+    }
+    return value;
+  }();
+  return count;
+}
 
 #ifndef TOPK_HARNESSED_MAX_SPLIT
 #define TOPK_HARNESSED_MAX_SPLIT 8
@@ -98,8 +138,22 @@ constexpr int WARP_SIZE = 32;
 constexpr size_t MAX_BIN_CACHE = 4096 * 2;
 
 #ifndef TOPK_MAX_CANDIDATES
+
+#if defined(__HIP_PLATFORM_AMD__)
+
+// gfx1151 exposes 64 KiB LDS per block; the Hopper default needs 144 KiB.
+#define TOPK_MAX_CANDIDATES 2048
+#define FULL_MASK 0xffffffffull
+
+#else
+
 #define TOPK_MAX_CANDIDATES MAX_BIN_CACHE
-#endif
+#define FULL_MASK 0xffffffff
+
+#endif // defined(__HIP_PLATFORM_AMD__)
+
+#endif // TOPK_MAX_CANDIDATES
+
 constexpr size_t SMEM_INPUT_SIZE = TOPK_MAX_CANDIDATES;
 
 constexpr size_t kSmem = 2 * SMEM_INPUT_SIZE * (sizeof(float) + sizeof(unsigned int));
@@ -364,7 +418,7 @@ __device__ __forceinline__ void local_calc_block_offset(int *s_block_count_ptr/*
 
   // per warp reduce
   for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-    local_count += __shfl_down_sync(0xffffffff, local_count, offset);
+    local_count += __shfl_down_sync(FULL_MASK, local_count, offset);
   }
   __syncthreads();
 
@@ -421,7 +475,7 @@ __device__ __forceinline__ void local_calc_block_offset_hist(int *s_block_count_
   }
   __syncwarp();
   for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-    local_count += __shfl_down_sync(0xffffffff, local_count, offset);
+    local_count += __shfl_down_sync(FULL_MASK, local_count, offset);
   }
   __syncthreads();
   if (lane_id == 0) {
@@ -471,7 +525,7 @@ __device__ __forceinline__ void local_calc_block_offset_with_s_input(int *s_bloc
 
   // per warp reduce
   for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-    local_count += __shfl_down_sync(0xffffffff, local_count, offset);
+    local_count += __shfl_down_sync(FULL_MASK, local_count, offset);
   }
   __syncthreads();
 
@@ -1204,10 +1258,13 @@ void launch_topk_kernel(
   setup_kernel_smem_once<&topk_kernel<TopK>, kSmem>();
 
   cudaFuncSetAttribute(&topk_kernel<TopK>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-  // NOTE (yiakwy) : opt into clusters larger than the portable 8-CTA cap (Hopper max 16) 
+
+#if ENABLE_HOPPER
+  // NOTE (yiakwy) : opt into clusters larger than the portable 8-CTA cap (Hopper max 16)
   if (split_kv > 8) {
     cudaFuncSetAttribute(&topk_kernel<TopK>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
   }
+#endif // ENABLE_HOPPER
 
 #if ENABLE_HOPPER
   cudaLaunchConfig_t config = {0};
@@ -1229,7 +1286,7 @@ void launch_topk_kernel(
   void* kernelArgs[] = {(void*)&params, (void*)&scratch_ptr, (void*)&use_split_kv, (void*)&skip_short_len};
 
   cudaLaunchCooperativeKernel((void*)&topk_kernel<TopK>, grid, block, kernelArgs, kSmem, stream);
-#endif
+#endif // ENABLE_HOPPER
 }
 
 // Single-CTA launcher for the short-sequence harnessed kernel.
@@ -1244,8 +1301,11 @@ void launch_topk_kernel_harnessed(
   setup_kernel_smem_once<&topk_kernel_harnessed<TopK>, kSmem>();
 
   cudaFuncSetAttribute(&topk_kernel_harnessed<TopK>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+
+#if ENABLE_HOPPER
   // Allow clusters larger than the portable 8-CTA cap (Hopper max 16).
   cudaFuncSetAttribute(&topk_kernel_harnessed<TopK>, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+#endif // ENABLE_HOPPER
 
 #if ENABLE_HOPPER
   cudaLaunchConfig_t config = {0};
@@ -1267,18 +1327,21 @@ void launch_topk_kernel_harnessed(
   void* kernelArgs[] = {(void*)&params, (void*)&scratch_ptr, (void*)&use_split_kv};
 
   cudaLaunchCooperativeKernel((void*)&topk_kernel_harnessed<TopK>, grid, block, kernelArgs, kSmem, stream);
-#endif
+#endif // ENABLE_HOPPER
 }
 
 // 16-CTA has better perforamnce in Small-K long-L workload.
 static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int split_kv) {
 #if ENABLE_HOPPER
   if ((topk == 512 || topk == 1024) && B <= 4) {
-    split_kv = MIN(CEILDIV(SMs, B), 16);
+    // split_kv = MIN(CEILDIV(SMs, B), 16);
+    split_kv = MIN(CEILDIV(device_sm_count(), B), 16);
   }
 #endif
   return split_kv;
 }
+
+#include "strix_halo/topk_fb_harnessed.cuh"
 
 #ifdef USE_TVM_FFI
 
@@ -1287,7 +1350,8 @@ void tvm_jit_fast_topk_launch(
     tvm::ffi::TensorView indices,
     tvm::ffi::TensorView lengths,
     tvm::ffi::TensorView row_starts,
-    int64_t has_row_starts) {
+    int64_t has_row_starts,
+    int64_t stream_ptr) {
   const int B = static_cast<int>(score.size(0));
   const int topk = static_cast<int>(indices.size(1));
   if (!(topk == 512 || topk == 1024 || topk == 2048)) {
@@ -1303,12 +1367,26 @@ void tvm_jit_fast_topk_launch(
   };
 
   const auto device = score.device();
-  cudaStream_t stream = static_cast<cudaStream_t>(
-      TVMFFIEnvGetStream(device.device_type, device.device_id));
+
+  // NOTE(yiakwy) : Hip Graph requires the caller passes torch's current stream 
+  cudaStream_t stream = stream_ptr != 0
+      ? reinterpret_cast<cudaStream_t>(stream_ptr)
+      : static_cast<cudaStream_t>(
+        TVMFFIEnvGetStream(device.device_type, device.device_id));
+
+#if defined(__HIP_PLATFORM_AMD__)
+  {
+    const int L_amdgpu = static_cast<int>(score.size(1));
+    if (L_amdgpu > 0) {
+      amdgpu::fast_topk_split_kv(params, B, topk, L_amdgpu, stream);
+      return;
+    }
+  }
+#endif
 
   unsigned int split_kv = 1;
-  if (B < SMs) {
-    split_kv = CEILDIV(SMs, B);
+  if (B < device_sm_count()/*B < SMs*/) {
+    split_kv = CEILDIV(device_sm_count()/*SMs*/, B);
     split_kv = MIN(split_kv, 8);
     if (B >= 64) {
       split_kv = MIN(split_kv, 2);
@@ -1387,6 +1465,7 @@ void tvm_jit_fast_topk_launch(
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk, tvm_jit_fast_topk_launch);
 #endif  // USE_TVM_FFI
 
+
 #if !defined(USE_TVM_FFI)
 void fast_topk_interface(
     const at::Tensor& score, at::Tensor& indices, const at::Tensor& lengths, std::optional<at::Tensor> row_starts_opt) {
@@ -1406,11 +1485,30 @@ void fast_topk_interface(
   // TODO (yiakwy) : use tvm ffi raw C interface to launch kernel, instead of Aten CUDAStream
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
+#if defined(__HIP_PLATFORM_AMD__)
+  // NOTE (yiakwy) : let the CUDA fallback run through hipify with
+  // FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK=1.
+  // 
+  // gfx1151 keeps the amdgpu pipeline as there is no cooperative launch.
+  static const bool use_cuda_fallback = [] {
+    const char* s = std::getenv("FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK");
+    return s != nullptr && std::atoi(s) != 0;
+  }();
+  if (!use_cuda_fallback) {
+    const int L_amdgpu = static_cast<int>(score.size(1));
+    if (L_amdgpu > 0) {
+      amdgpu::fast_topk_split_kv(params, static_cast<int>(B), topk, L_amdgpu, stream);
+      return;
+    }
+  }
+#endif
+
 #if ENABLE_HOPPER
   // NOTE(yiakwy) : in hopper platform only maximum 8 blocks per cluster are supported to use NoC
   constexpr int max_kv_split = 8;
 #else
-  const int max_kv_split = SMs;
+  // const int max_kv_split = SMs;
+  const int max_kv_split = device_sm_count();
 #endif
 
   // Ablation override (read once per process)
@@ -1420,8 +1518,8 @@ void fast_topk_interface(
   }();
 
   unsigned int split_kv = 1;
-  if (B < SMs) {  // we have enough batches of data to run in parallel
-    split_kv = CEILDIV(SMs, B);
+  if (B < device_sm_count()/*B < SMs*/) {  // we have enough batches of data to run in parallel
+    split_kv = CEILDIV(device_sm_count()/*SMs*/, B);
     split_kv = MIN(split_kv, max_kv_split);
 
 #if ENABLE_HOPPER
@@ -1517,8 +1615,8 @@ void fast_topk_interface(
   if (use_harnessed) {
     // Independent split budget for the harnessed path (can exceed the 8-CTA
     // portable cluster cap, up to the non-portable max), so a single row can
-    // occupy more SMs at short L. `bs`-dependent: CEILDIV(SMs, B).
-    unsigned int split_h = CEILDIV(SMs, B);
+    // occupy more SMs at short L. `bs`-dependent: CEILDIV(device_sm_count(), B).
+    unsigned int split_h = CEILDIV(device_sm_count()/*SMs*/, B);
     if (split_h > (unsigned int)TOPK_HARNESSED_MAX_SPLIT) split_h = (unsigned int)TOPK_HARNESSED_MAX_SPLIT;
     if (split_h < 1u) split_h = 1u;
     const dim3 grid_h(B, split_h, 1);

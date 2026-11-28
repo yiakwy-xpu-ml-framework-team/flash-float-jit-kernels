@@ -41,10 +41,13 @@ def is_hip(hip_sdk_root=None) -> bool:
         return False, None
 
     # we provide torch for the base env, check whether it is valid installation
+    #
+    # NOTE (yiakwy) : on AIPC 395 MAX (WSL GPU-PV) ROCm loads librocdxg.so, 
+    # whose init and teardown banners go to stderr. Keep stderr out of the pipe.
     result = subprocess.run(
         [f"{SDK_ROOT}/bin/rocminfo | grep -o -m1 'gfx.*'"],
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.DEVNULL,
         text=True,
         shell=True,
     )
