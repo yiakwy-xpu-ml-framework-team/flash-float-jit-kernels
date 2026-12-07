@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// AMDGPU TopK pipeline (strix_halo).
+// AMDGPU topk FALLBACK for the CUDA cluster/NoC kernel ("fb" == fallback; this
+// file was renamed from strix_halo/topk_fallback.cuh).
+//
+// This is NOT a duplicate of `jit_kernel/csrc/topk_indexer/topk_harnessed.cuh`:
+//   * topk_harnessed.cuh is the single-launch CUDA cooperative/distributed
+//     kernel (cluster DSMEM + grid sync) used on Hopper.
+//   * this file is the ROCm implementation of the same radix algorithm, split
+//     into 3 explicit launches because gfx1151 has neither thread-block
+//     clusters nor cooperative launch.
 //
 // Included by topk_indexer_radix.cu under __HIP_PLATFORM_AMD__ only. It sees
 // FastTopKParams / device_sm_count / MIN / MAX from that translation unit, so
