@@ -1338,7 +1338,7 @@ void launch_topk_kernel_harnessed(
 // 16-CTA has better perforamnce in Small-K long-L workload.
 static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int split_kv) {
 #if ENABLE_HOPPER
-  if ((topk == 512 || topk == 1024) && B <= 4) {
+  if ((topk == 512 || topk == 1024 || topk == 2048) && B <= 4) {
     // split_kv = MIN(CEILDIV(SMs, B), 16);
     split_kv = MIN(CEILDIV(device_sm_count(), B), 16);
   }
