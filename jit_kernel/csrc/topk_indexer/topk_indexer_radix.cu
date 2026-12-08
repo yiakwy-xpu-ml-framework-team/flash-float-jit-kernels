@@ -1588,6 +1588,95 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk_single_cta, tvm_jit_fast_topk_fb_small_k
 #endif  // USE_TVM_FFI
 
 
+namespace dist_radix {
+constexpr int NBINS=4096, KEY_SHIFT=4, THREADS=1024, ITEMS=NBINS/THREADS;
+constexpr int RB=8, RS=256;
+__device__ __forceinline__ uint32_t ck12(float x){ __half h=__float2half_rn(x); uint16_t b=__half_as_ushort(h); uint16_t o=(b&0x8000u)?(uint16_t)~b:(uint16_t)(b|0x8000u); return (uint32_t)(o>>KEY_SHIFT); }
+__device__ __forceinline__ uint32_t ok32(float x){ uint32_t u=__float_as_uint(x); return (u&0x80000000u)?~u:(u|0x80000000u); }
+__device__ __forceinline__ int row_of(int B,int total,int cid){ if(B<=1) return 0; int base=total/B,rem=total%B,st=0; for(int r=0;r<B;++r){int cnt=base+(r<rem); if(cid<st+cnt) return r; st+=cnt;} return B-1; }
+__device__ __forceinline__ void threshold4096(const int* h,int target,int* sh,int* wt,int* wp,int* out){
+  int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
+  for(int i=tid;i<NBINS;i+=blockDim.x) sh[i]=h[i];
+  __syncthreads();
+  int ts=0;
+#pragma unroll
+  for(int j=0;j<ITEMS;++j) ts+=sh[tid*ITEMS+j];
+  int inc=ts;
+#pragma unroll
+  for(int off=1;off<32;off<<=1){int n=__shfl_up_sync(0xffffffffu,inc,off); if(lane>=off) inc+=n;}
+  int we=inc-ts;
+  if(lane==31) wt[warp]=inc;
+  __syncthreads();
+  if(warp==0){int w=wt[lane],wi=w;
+#pragma unroll
+    for(int off=1;off<32;off<<=1){int n=__shfl_up_sync(0xffffffffu,wi,off); if(lane>=off) wi+=n;}
+    wp[lane]=wi-w;}
+  __syncthreads();
+  int total=wp[31]+wt[31];
+  int pb=wp[warp]+we;
+  if(total<target){ if(tid==0) *out=0; }
+  else { int tg=total-target,loc=0;
+#pragma unroll
+    for(int j=0;j<ITEMS;++j){int b=tid*ITEMS+j; int bf=pb+loc; loc+=sh[b]; int af=pb+loc; if(bf<=tg&&af>tg){*out=b;}}
+  }
+}
+__global__ void topk_kernel_sampled(const float* __restrict__ scores,int L,int B,int nc,int C,int stride,int k_sample,int K,int cap,
+  int* __restrict__ lhist,int* __restrict__ lthr,int* __restrict__ lcount,
+  float* __restrict__ cval,int* __restrict__ cidx,
+  int* __restrict__ done,int* __restrict__ fallback,
+  int* __restrict__ mhist,int* __restrict__ mctl,int* __restrict__ out){
+  __shared__ int sh[NBINS]; __shared__ int wt[32],wp[32];
+  const int cid=blockIdx.y, cta=blockIdx.x, tid=threadIdx.x, lane=tid&31;
+  const int row=row_of(B,nc,cid);
+  const float* rp=scores+(size_t)row*L;
+  const int chunk=(L+nc-1)/nc; const int cs=cid*chunk, ce=min(cs+chunk,L);
+  const int sub=(ce-cs+C-1)/C; const int st=cs+cta*sub, en=min(st+sub,ce);
+  for(int i=tid;i<NBINS;i+=blockDim.x) sh[i]=0; __syncthreads();
+  for(int i=st+tid*stride;i<en;i+=blockDim.x*stride) atomicAdd(&sh[ck12(rp[i])],1);
+  __syncthreads();
+  cg::cluster_group cl=cg::this_cluster(); cl.sync();
+  const int slice=NBINS/C, lo=cta*slice, hi=min(lo+slice,NBINS);
+  for(int b=lo+tid;b<hi;b+=blockDim.x){int s=0; for(int r=0;r<C;++r){int* p=cl.map_shared_rank(sh,r); s+=p[b];} lhist[(size_t)cid*NBINS+b]=s;}
+  __threadfence(); cl.sync(); __threadfence();
+  if(cta==0){ threshold4096(lhist+(size_t)cid*NBINS,k_sample,sh,wt,wp,lthr+cid); }
+  cl.sync();
+  const int t=lthr[cid];
+  const int nloop=(en-st+blockDim.x-1)/blockDim.x;
+  for(int it=0;it<nloop;++it){ int i=st+it*blockDim.x+tid; bool act=i<en; float x=act?rp[i]:__int_as_float(0xff800000);
+    bool pred=act&&(ck12(x)>=(uint32_t)t); unsigned mask=__ballot_sync(0xffffffffu,pred); int lead=__ffs(mask)-1; int base=0;
+    if(mask&&lane==lead) base=atomicAdd(&lcount[cid],__popc(mask));
+    base=__shfl_sync(0xffffffffu,base,mask==0?0:lead);
+    if(pred&&mask){int pos=base+__popc(mask&((1u<<lane)-1u)); if(pos<cap){cval[(size_t)cid*cap+pos]=x; cidx[(size_t)cid*cap+pos]=i;}}
+  }
+  __threadfence(); cl.sync();
+  if(cta==0 && tid==0){if(lcount[cid]<K||lcount[cid]>cap) atomicExch(fallback,1); __threadfence(); int old=atomicAdd(done,1); mctl[5+cid]=(old==nc-1);}
+  cl.sync();
+  if(!mctl[5+cid]) return;
+  if(cta==0 && tid==0){mctl[0]=0;mctl[1]=0;mctl[2]=0;mctl[3]=0;mctl[4]=cid;}
+  cl.sync();
+  unsigned int prefix=0; int remaining=K;
+  for(int shift=24;shift>=0;shift-=RB){
+    for(int b=tid;b<RS;b+=blockDim.x) sh[b]=0; cl.sync();
+    const int g=cta*blockDim.x+tid, gs=C*blockDim.x;
+    for(int cc=0;cc<nc;++cc){int n=min(lcount[cc],cap); for(int i=g;i<n;i+=gs){uint32_t key=ok32(cval[(size_t)cc*cap+i]); bool inp=(shift+RB>=32)||((key>>(shift+RB))==(prefix>>(shift+RB))); if(inp) atomicAdd(&sh[(key>>shift)&(RS-1)],1);}}
+    __syncthreads();
+    for(int b=tid;b<RS;b+=blockDim.x) mhist[cta*RS+b]=sh[b];
+    __threadfence(); cl.sync(); __threadfence();
+    if(cta==0){for(int b=tid;b<RS;b+=blockDim.x){int s=0; for(int r=0;r<C;++r) s+=mhist[r*RS+b]; sh[b]=s;}
+      __syncthreads(); if(tid==0){int cum=0,bs=0; for(int b=RS-1;b>=0;--b){cum+=sh[b]; if(cum>=remaining){bs=b;break;}} mctl[0]=bs; mctl[1]=cum-sh[bs]; __threadfence();}}
+    cl.sync(); __threadfence(); prefix|=(unsigned)mctl[0]<<shift; remaining-=mctl[1]; cl.sync();
+  }
+  if(cta==0 && tid==0){mctl[2]=0;mctl[3]=0;mctl[4]=(int)prefix;} cl.sync();
+  const int g=cta*blockDim.x+tid, gs=C*blockDim.x;
+  for(int cc=0;cc<nc;++cc){int n=min(lcount[cc],cap); for(int i=g;i<n;i+=gs){uint32_t key=ok32(cval[(size_t)cc*cap+i]);
+    if(key>prefix){int pos=atomicAdd(&mctl[3],1); if(pos<K) out[row*K+pos]=cidx[(size_t)cc*cap+i];}
+    else if(key==prefix){int tie=atomicAdd(&mctl[2],1); if(tie<remaining){int pos=atomicAdd(&mctl[3],1); if(pos<K) out[row*K+pos]=cidx[(size_t)cc*cap+i];}}}}
+  cl.sync();
+  if(cta==0 && tid==0) done[0]=0;
+  if(cta==0){for(int i=tid;i<nc;i+=blockDim.x) lcount[i]=0;}
+}
+} // namespace
+
 #if !defined(USE_TVM_FFI)
 void fast_topk_interface(
     const at::Tensor& score, at::Tensor& indices, const at::Tensor& lengths, std::optional<at::Tensor> row_starts_opt) {
@@ -1907,8 +1996,820 @@ void fast_topk_transform_ragged_interface(
 }
 
 #include <torch/extension.h>
+std::vector<torch::Tensor> fast_topk_sampled_interface(torch::Tensor scores,torch::Tensor out,torch::Tensor lhist,torch::Tensor lthr,torch::Tensor lcount,torch::Tensor cval,torch::Tensor cidx,torch::Tensor done,torch::Tensor fallback,torch::Tensor mhist,torch::Tensor mctl,int64_t K,int64_t C,int64_t nc,int64_t cap,int64_t stride,int64_t margin){
+  int L=scores.size(1), B=scores.size(0); int ks=(int)((K*margin+stride-1)/stride);
+  cudaStream_t stream=at::cuda::getCurrentCUDAStream();
+  cudaFuncSetAttribute(dist_radix::topk_kernel_sampled,cudaFuncAttributeNonPortableClusterSizeAllowed,1);
+  cudaLaunchConfig_t cfg={}; cfg.gridDim=dim3(C,nc,1); cfg.blockDim=dim3(dist_radix::THREADS,1,1); cfg.dynamicSmemBytes=0; cfg.stream=stream;
+  cudaLaunchAttribute at[1]; at[0].id=cudaLaunchAttributeClusterDimension; at[0].val.clusterDim={(unsigned)C,1,1}; cfg.attrs=at; cfg.numAttrs=1;
+  auto err=cudaLaunchKernelEx(&cfg,dist_radix::topk_kernel_sampled,scores.data_ptr<float>(),L,B,(int)nc,(int)C,(int)stride,ks,(int)K,(int)cap,
+    lhist.data_ptr<int>(),lthr.data_ptr<int>(),lcount.data_ptr<int>(),cval.data_ptr<float>(),cidx.data_ptr<int>(),
+    done.data_ptr<int>(),fallback.data_ptr<int>(),mhist.data_ptr<int>(),mctl.data_ptr<int>(),out.data_ptr<int>());
+  TORCH_CHECK(err==cudaSuccess, "fast_topk_sampled launch: ", cudaGetErrorString(err));
+  err=cudaGetLastError(); TORCH_CHECK(err==cudaSuccess, "fast_topk_sampled kernel: ", cudaGetErrorString(err));
+  return {out,lcount,fallback};
+}
+
+
+namespace topk_ladder {
+
+using topk_common::hist_inc;
+using topk_common::warp_suffix_sum_256;
+using topk_common::ladder_slab_append;
+using topk_common::ladder_arrival_word;
+using topk_common::ladder_arrival_rank;
+using topk_common::ordered_float;
+
+constexpr int kRadix = 256;
+constexpr int kSampleBlocks = 128;
+constexpr int kBlockFloats = 32;
+constexpr int kSampleFloats = kSampleBlocks * kBlockFloats;
+
+__device__ __forceinline__ int find_bin(const int* suffix, int target) {
+  int lo = 0, hi = kRadix;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (suffix[mid] > target) lo = mid + 1;
+    else hi = mid;
+  }
+  const int b = lo - 1;
+  if (b >= 0 && b < kRadix && suffix[b] > target && suffix[b + 1] <= target) return b;
+  return -1;
+}
+
+__device__ __forceinline__ void hist16_inc(uint32_t* h, int b) {
+  atomicAdd(&h[b >> 1], (b & 1) ? 0x10000u : 1u);
+}
+
+__device__ __forceinline__ int hist16_get(const uint32_t* h, int b) {
+  const uint32_t w = h[b >> 1];
+  return (int)((b & 1) ? (w >> 16) : (w & 0xFFFFu));
+}
+
+__device__ __forceinline__ unsigned long long globaltimer_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+__global__ void topk_kernel_ladder(
+    const float* __restrict__ scores,
+    int* __restrict__ out,
+    unsigned long long* __restrict__ slab,
+    int* __restrict__ cnt_lo,
+    int* __restrict__ cnt_hi,
+    int* __restrict__ ovf,
+    unsigned long long* __restrict__ arrival,
+    int* __restrict__ fallback,
+    int* __restrict__ dbg,
+    unsigned long long* __restrict__ scratch,
+    unsigned long long* __restrict__ trace,
+    int* __restrict__ g_cursor,
+    int debug, int phase, int mode,
+    int L, int K, int nc, int cap, int sample_step) {
+  extern __shared__ uint32_t s_keys[];
+  __shared__ int s_hist[kRadix], s_hist2[kRadix], s_suffix[kRadix + 1];
+  __shared__ int s_pos, s_cnt_lo, s_cnt_hi;
+  __shared__ int s_tau_hi, s_tau_lo, s_is_last;
+  __shared__ int s_out_pos, s_tie_pos;
+  __shared__ int s_prefix, s_remaining, s_threshold;
+  __shared__ int s_counts[512], s_counts_hi[512], s_off[513], s_total_active, s_ovf[512];
+  __shared__ int s_sample_total, s_above_hi, s_above_lo, s_rem_hi;
+  __shared__ int s_warp[32], s_warp_off[32], s_use_hi;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+  const int cta = blockIdx.x;
+  const float* rp = scores;
+
+  if (tid == 0) {
+    s_pos = 0; s_cnt_lo = 0; s_cnt_hi = 0;
+    s_tau_hi = 0; s_tau_lo = 0; s_is_last = 0;
+    s_out_pos = 0; s_tie_pos = 0;
+    if (debug) {
+      unsigned smid;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+      trace[(size_t)cta * 16 + 15] = smid;
+      trace[(size_t)cta * 16 + 0] = globaltimer_ns();
+    }
+  }
+  for (int i = tid; i < kRadix; i += blockDim.x) { s_hist[i] = 0; s_hist2[i] = 0; }
+  __syncthreads();
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 10] = globaltimer_ns();
+
+  // ---- one global sample pass: store keys + top-8 histogram ----
+  for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+    const float4 v = reinterpret_cast<const float4*>(rp + (size_t)b * sample_step)[lane & 7];
+    const uint32_t k0 = ordered_float(v.x), k1 = ordered_float(v.y);
+    const uint32_t k2 = ordered_float(v.z), k3 = ordered_float(v.w);
+    const int base = b * kBlockFloats + (lane & 7) * 4;
+    s_keys[base + 0] = k0; s_keys[base + 1] = k1;
+    s_keys[base + 2] = k2; s_keys[base + 3] = k3;
+    hist_inc(&s_hist[k0 >> 24]); hist_inc(&s_hist[k1 >> 24]);
+    hist_inc(&s_hist[k2 >> 24]); hist_inc(&s_hist[k3 >> 24]);
+  }
+  __syncthreads();
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 1] = globaltimer_ns();
+
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+  __syncthreads();
+
+  const int target_hi = max(1, (int)((long long)kSampleFloats * K * 3 / (2LL * L)));
+  const int target_lo = max(target_hi + 1,
+                            (int)((long long)kSampleFloats * K * 4 / (long long)L));
+  __shared__ int s_b0_hi, s_b0_lo;
+  if (tid == 0) {
+    s_sample_total = s_suffix[0];
+    s_b0_hi = (target_hi >= s_suffix[0]) ? 0 : find_bin(s_suffix, target_hi);
+    s_b0_lo = (target_lo >= s_suffix[0]) ? 0 : find_bin(s_suffix, target_lo);
+    s_above_hi = (s_b0_hi + 1 < kRadix) ? s_suffix[s_b0_hi + 1] : 0;
+    s_above_lo = (s_b0_lo + 1 < kRadix) ? s_suffix[s_b0_lo + 1] : 0;
+  }
+  __syncthreads();
+  const int b0_hi = s_b0_hi;
+  const int b0_lo = s_b0_lo;
+
+  // ---- level 2 for the high rung ----
+  for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+    const int base = b * kBlockFloats + (lane & 7) * 4;
+    const uint32_t k0 = s_keys[base + 0], k1 = s_keys[base + 1];
+    const uint32_t k2 = s_keys[base + 2], k3 = s_keys[base + 3];
+    if ((int)(k0 >> 24) == b0_hi) hist_inc(&s_hist2[(k0 >> 16) & 0xFF]);
+    if ((int)(k1 >> 24) == b0_hi) hist_inc(&s_hist2[(k1 >> 16) & 0xFF]);
+    if ((int)(k2 >> 24) == b0_hi) hist_inc(&s_hist2[(k2 >> 16) & 0xFF]);
+    if ((int)(k3 >> 24) == b0_hi) hist_inc(&s_hist2[(k3 >> 16) & 0xFF]);
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+  __syncthreads();
+  int tau_hi16 = 0, rem16 = 0;
+  if (tid == 0) {
+    const int rem = target_hi - s_above_hi;
+    const int b1 = find_bin(s_suffix, rem);
+    tau_hi16 = (b1 >= 0) ? ((b0_hi << 8) | b1) : 0;
+    rem16 = (b1 >= 0) ? (rem - s_suffix[b1 + 1]) : 0;
+    if (target_hi >= s_sample_total) { tau_hi16 = 0; rem16 = 0; }
+    s_tau_hi = tau_hi16;
+    s_rem_hi = rem16;
+  }
+  __syncthreads();
+  tau_hi16 = s_tau_hi;
+  rem16 = s_rem_hi;
+
+  // Third sample level: refine the high rung to 24 bits for a tight slab.
+  for (int i = tid; i < kRadix; i += blockDim.x) s_hist2[i] = 0;
+  __syncthreads();
+  if (tau_hi16 != 0) {
+    for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+      const int base = b * kBlockFloats + (lane & 7) * 4;
+      const uint32_t k0 = s_keys[base + 0], k1 = s_keys[base + 1];
+      const uint32_t k2 = s_keys[base + 2], k3 = s_keys[base + 3];
+      if ((int)(k0 >> 16) == tau_hi16) hist_inc(&s_hist2[(k0 >> 8) & 0xFF]);
+      if ((int)(k1 >> 16) == tau_hi16) hist_inc(&s_hist2[(k1 >> 8) & 0xFF]);
+      if ((int)(k2 >> 16) == tau_hi16) hist_inc(&s_hist2[(k2 >> 8) & 0xFF]);
+      if ((int)(k3 >> 16) == tau_hi16) hist_inc(&s_hist2[(k3 >> 8) & 0xFF]);
+    }
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+  __syncthreads();
+  int tau_hi24 = 0;
+  if (tid == 0) {
+    if (tau_hi16 != 0 && rem16 > 0) {
+      const int b2 = find_bin(s_suffix, rem16 - 1);
+      tau_hi24 = (tau_hi16 << 8) | (b2 >= 0 ? b2 : 0);
+    }
+    s_tau_hi = tau_hi24;
+  }
+  __syncthreads();
+  tau_hi24 = s_tau_hi;
+
+  const int tau_lo16 = tau_hi16;
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 2] = globaltimer_ns();
+
+  const uint32_t tau_hi_key = (uint32_t)tau_hi24 << 8;
+  const uint32_t tau_lo_key = tau_hi_key;
+
+  // ---- streaming pass ----
+  const int chunk = ((L + nc - 1) / nc + 3) & ~3;
+  const int st = cta * chunk;
+  const int en = min(st + chunk, L);
+  const float4* rp4 = reinterpret_cast<const float4*>(rp);
+  const int st4 = st >> 2;
+  const int en4 = en >> 2;
+  int local_lo = 0;
+  const int nloop = (en4 > st4) ? ((en4 - st4 + blockDim.x - 1) / blockDim.x) : 0;
+  for (int it = 0; it < nloop; ++it) {
+    const int i = st4 + it * blockDim.x + tid;
+    const bool act = i < en4;
+    const float4 v = act ? rp4[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const uint32_t k0 = ordered_float(v.x), k1 = ordered_float(v.y);
+    const uint32_t k2 = ordered_float(v.z), k3 = ordered_float(v.w);
+    const bool p0 = act && (k0 >= tau_hi_key);
+    const bool p1 = act && (k1 >= tau_hi_key);
+    const bool p2 = act && (k2 >= tau_hi_key);
+    const bool p3 = act && (k3 >= tau_hi_key);
+    const unsigned m = (p0 ? 1u : 0u) | (p1 ? 2u : 0u) |
+                       (p2 ? 4u : 0u) | (p3 ? 8u : 0u);
+    const int cnt = __popc(m);
+    local_lo += cnt;
+    int inc = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int t = __shfl_up_sync(0xffffffffu, inc, off);
+      if (lane >= off) inc += t;
+    }
+    const int warp_total = __shfl_sync(0xffffffffu, inc, 31);
+    int base = 0;
+    int* cursor = (mode == 0) ? g_cursor : &s_pos;
+    if (lane == 31 && warp_total > 0) base = atomicAdd(cursor, warp_total);
+    base = __shfl_sync(0xffffffffu, base, 31);
+    int pos = base + inc - cnt;
+    unsigned long long* dst = (mode == 0) ? scratch : (slab + (size_t)cta * cap);
+    const int limit = (mode == 0) ? (nc * cap) : cap;
+    if (m & 1u) { if (pos < limit) dst[pos] = ((unsigned long long)k0 << 32) | (uint32_t)(i * 4); ++pos; }
+    if (m & 2u) { if (pos < limit) dst[pos] = ((unsigned long long)k1 << 32) | (uint32_t)(i * 4 + 1); ++pos; }
+    if (m & 4u) { if (pos < limit) dst[pos] = ((unsigned long long)k2 << 32) | (uint32_t)(i * 4 + 2); ++pos; }
+    if (m & 8u) { if (pos < limit) dst[pos] = ((unsigned long long)k3 << 32) | (uint32_t)(i * 4 + 3); ++pos; }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    local_lo += __shfl_down_sync(0xffffffffu, local_lo, off);
+  }
+  if (lane == 0) atomicAdd(&s_cnt_lo, local_lo);
+  __syncthreads();
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 3] = globaltimer_ns();
+
+  if (tid == 0) {
+    cnt_lo[cta] = s_cnt_lo;
+    cnt_hi[cta] = s_cnt_lo;
+    ovf[cta] = (mode == 0) ? 0 : (s_pos > cap);
+  }
+  __syncthreads();
+  if (phase == 1) return;
+  if (tid == 0) {
+    __threadfence();
+    const unsigned long long old = atomicAdd(arrival, ladder_arrival_word(s_pos));
+    s_is_last = (ladder_arrival_rank(old) == nc - 1);
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+  __threadfence();
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 4] = globaltimer_ns();
+
+  // ---- last-arrival merge ----
+  __shared__ int s_total_lo, s_total_hi, s_any_ovf;
+  if (tid < nc && tid < 512) {
+    s_counts[tid] = min(__ldcg(&cnt_lo[tid]), cap);
+    s_ovf[tid] = __ldcg(&ovf[tid]);
+  }
+  __syncthreads();
+  if (tid == 0) { s_total_lo = 0; s_total_hi = 0; s_any_ovf = 0; }
+  __syncthreads();
+  {
+    const bool in = tid < nc && tid < 512;
+    int lo = in ? s_counts[tid] : 0;
+    int ao = (in && s_ovf[tid]) ? 1 : 0;
+    for (int off = 16; off > 0; off >>= 1) {
+      lo += __shfl_down_sync(0xffffffffu, lo, off);
+      ao += __shfl_down_sync(0xffffffffu, ao, off);
+    }
+    if (lane == 0) {
+      atomicAdd(&s_total_lo, lo);
+      atomicAdd(&s_any_ovf, ao);
+    }
+  }
+  __syncthreads();
+  const int total_lo = s_total_lo;
+  const int total_hi = total_lo;
+  const int any_ovf = s_any_ovf;
+  if (any_ovf || total_lo < K || nc > 512 ||
+      (mode == 0 && total_lo > nc * cap)) {
+    if (tid == 0) {
+      fallback[0] = 1;
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+    return;
+  }
+  if (tid == 0) s_use_hi = 1;
+  __syncthreads();
+  const bool use_hi = true;
+  const uint32_t base16 = (uint32_t)tau_hi16;
+  const uint32_t active_key = base16 << 16;
+
+  int total = total_lo;
+  if (mode == 1) {
+    if (tid == 0) {
+      int acc = 0;
+      const int ncs = nc < 512 ? nc : 512;
+      for (int c = 0; c < ncs; ++c) { s_off[c] = acc; acc += s_counts[c]; }
+      s_off[ncs] = acc;
+      s_total_active = acc;
+    }
+    __syncthreads();
+    total = s_total_active;
+    if (total < K) {
+      if (tid == 0) {
+        fallback[0] = 1; arrival[0] = 0;
+        for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+
+    for (int c = warp; c < nc; c += nwarps) {
+      const int n = s_counts[c];
+      const int pos = s_off[c];
+      int i = lane << 1;
+      for (; i + 1 < n; i += 64) {
+        const ulonglong2 v = *reinterpret_cast<const ulonglong2*>(
+            &slab[(size_t)c * cap + i]);
+        scratch[pos + i] = v.x;
+        scratch[pos + i + 1] = v.y;
+      }
+      if ((n & 1) && lane == 0) {
+        scratch[pos + n - 1] = __ldcg(&slab[(size_t)c * cap + n - 1]);
+      }
+    }
+    __syncthreads();
+  }
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 5] = globaltimer_ns();
+
+  const bool use24 = (L >= 512 * 1024);
+  const uint32_t base = use24 ? (uint32_t)tau_hi24 : (uint32_t)tau_hi16;
+  const int delta_shift = use24 ? 8 : 16;
+  for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+  __syncthreads();
+  for (int i = tid; i < total; i += blockDim.x) {
+    const unsigned long long e = scratch[i];
+    const uint32_t key = (uint32_t)(e >> 32);
+    int d = (int)(key >> delta_shift) - (int)base;
+    if (d < 0) continue;
+    if (d >= kRadix) d = kRadix - 1;
+    hist_inc(&s_hist[d]);
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+  __syncthreads();
+  int prefix = 0, remaining = 0;
+  if (tid == 0) {
+    const int d = find_bin(s_suffix, K - 1);
+    if (d < 0 || d == kRadix - 1) {
+      dbg[0] = 2; dbg[2] = total; dbg[6] = d; fallback[0] = 1;
+    } else {
+      prefix = (int)base + d;
+      remaining = K - s_suffix[d + 1];
+      s_prefix = prefix;
+      s_remaining = remaining;
+    }
+  }
+  __syncthreads();
+  if (fallback[0]) {
+    if (tid == 0) {
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+    return;
+  }
+  prefix = s_prefix;
+  remaining = s_remaining;
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 6] = globaltimer_ns();
+
+  int rem3 = 0;
+  uint32_t threshold = 0;
+  if (use24) {
+    // Crossing 24-bit prefix: refine the final byte.
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 8) == prefix) hist_inc(&s_hist[key & 0xFF]);
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_lo = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, remaining - 1);
+      if (b < 0) { dbg[0] = 5; dbg[6] = remaining; fallback[0] = 1; }
+      else { byte_lo = b; rem3 = remaining - s_suffix[b + 1]; s_prefix = b; s_remaining = rem3; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      if (tid == 0) {
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_lo = s_prefix;
+    rem3 = s_remaining;
+    threshold = ((uint32_t)prefix << 8) | (uint32_t)byte_lo;
+    dbg[9] = 0;
+    dbg[10] = byte_lo;
+  } else {
+    const int prefix16 = prefix;
+    // Low16 high byte inside the crossing 16-bit prefix.
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 16) == prefix16) hist_inc(&s_hist[(key >> 8) & 0xFF]);
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_hi = 0, rem2 = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, remaining - 1);
+      if (b < 0) { dbg[0] = 4; dbg[6] = remaining; fallback[0] = 1; }
+      else { byte_hi = b; rem2 = remaining - s_suffix[b + 1]; s_prefix = b; s_remaining = rem2; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      if (tid == 0) {
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_hi = s_prefix;
+    rem2 = s_remaining;
+    if (debug && tid == 0) trace[(size_t)cta * 16 + 7] = globaltimer_ns();
+
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 16) == prefix16 && (int)((key >> 8) & 0xFF) == byte_hi) {
+        hist_inc(&s_hist[key & 0xFF]);
+      }
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_lo = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, rem2 - 1);
+      if (b < 0) { dbg[0] = 5; dbg[6] = rem2; fallback[0] = 1; }
+      else { byte_lo = b; rem3 = rem2 - s_suffix[b + 1]; s_prefix = b; s_remaining = rem3; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      if (tid == 0) {
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_lo = s_prefix;
+    rem3 = s_remaining;
+    threshold = ((uint32_t)prefix16 << 16) |
+                ((uint32_t)byte_hi << 8) | (uint32_t)byte_lo;
+    dbg[9] = byte_hi;
+    dbg[10] = byte_lo;
+  }
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 8] = globaltimer_ns();
+
+  // Output.
+  s_out_pos = 0;
+  s_tie_pos = 0;
+  __syncthreads();
+  for (int i = tid; i < total; i += blockDim.x) {
+    const unsigned long long e = scratch[i];
+    const uint32_t key = (uint32_t)(e >> 32);
+    const uint32_t idx = (uint32_t)e;
+    if (key > threshold) {
+      const int pos = atomicAdd(&s_out_pos, 1);
+      if (pos < K) out[pos] = (int)idx;
+    } else if (key == threshold) {
+      const int tie = atomicAdd(&s_tie_pos, 1);
+      if (tie < rem3) {
+        const int pos = atomicAdd(&s_out_pos, 1);
+        if (pos < K) out[pos] = (int)idx;
+      }
+    }
+  }
+  __syncthreads();
+  if (debug && tid == 0) trace[(size_t)cta * 16 + 9] = globaltimer_ns();
+  if (tid == 0) {
+    dbg[0] = tau_hi16; dbg[1] = tau_lo16;
+    dbg[2] = total_lo; dbg[3] = total_hi;
+    dbg[4] = 1; dbg[5] = prefix;
+    dbg[6] = rem3; dbg[7] = s_out_pos; dbg[8] = s_tie_pos;
+    dbg[11] = (int)threshold; dbg[12] = total;
+    if (!debug) {
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < nc; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+  }
+}
+
+void run_ladder(torch::Tensor scores, torch::Tensor out, torch::Tensor slab,
+         torch::Tensor cnt_lo, torch::Tensor cnt_hi, torch::Tensor ovf,
+         torch::Tensor arrival, torch::Tensor fallback, torch::Tensor dbg,
+         torch::Tensor scratch, torch::Tensor trace, torch::Tensor g_cursor,
+         int64_t debug, int64_t phase, int64_t K, int64_t nc, int64_t cap,
+         int64_t sample_step, int64_t block) {
+  const int L = (int)scores.size(1);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  static bool attr_set = false;
+  if (!attr_set) {
+    cudaFuncSetAttribute(topk_kernel_ladder, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kSampleFloats * 4);
+    attr_set = true;
+  }
+  topk_kernel_ladder<<<(int)nc, (int)block, kSampleFloats * 4, stream>>>(
+      scores.data_ptr<float>(), out.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(slab.data_ptr<int64_t>()),
+      cnt_lo.data_ptr<int>(), cnt_hi.data_ptr<int>(), ovf.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(arrival.data_ptr<int64_t>()),
+      fallback.data_ptr<int>(), dbg.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(scratch.data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(trace.data_ptr<int64_t>()),
+      g_cursor.data_ptr<int>(), (int)debug, (int)phase, 0, L, (int)K,
+      (int)nc, (int)cap, (int)sample_step);
+  const cudaError_t err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "ladder16 launch: ", cudaGetErrorString(err));
+}
+
+
+template <int CTAS>
+__device__ __forceinline__ void sync_ctas() {
+  if constexpr (CTAS == 1) {
+    __syncthreads();
+  } else {
+    cg::this_cluster().sync();
+  }
+}
+
+template <int CTAS>
+__global__ void topk_kernel_ladder_refine(
+    const unsigned long long* __restrict__ slab,
+    const int* __restrict__ cnt_lo,
+    const int* __restrict__ ovf,
+    unsigned long long* __restrict__ scratch,
+    int* __restrict__ goff,
+    int* __restrict__ gtotal,
+    int* __restrict__ mhist,
+    int* __restrict__ mctl,
+    int* __restrict__ gout_pos,
+    int* __restrict__ gtie_pos,
+    int* __restrict__ out,
+    int* __restrict__ fallback,
+    int K, int nc, int cap) {
+  __shared__ int s_hist[kRadix], s_suffix[kRadix + 1];
+  __shared__ int s_counts[512], s_ovf[512], s_off[513];
+  const int cta = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+
+  if (cta == 0) {
+    if (tid == 0) {
+      mctl[0] = 0; mctl[1] = 0; mctl[2] = 1; mctl[3] = 1;
+      gtotal[0] = 0; gtotal[1] = 0; gtotal[2] = 0;
+      *gout_pos = 0; *gtie_pos = 0;
+    }
+    if (tid < nc && tid < 512) {
+      s_counts[tid] = min(__ldcg(&cnt_lo[tid]), cap);
+      s_ovf[tid] = __ldcg(&ovf[tid]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int total = 0, ao = 0;
+      const int ncs = nc < 512 ? nc : 512;
+      for (int c = 0; c < ncs; ++c) { total += s_counts[c]; ao |= s_ovf[c]; }
+      int acc = 0;
+      for (int c = 0; c < ncs; ++c) { s_off[c] = acc; acc += s_counts[c]; }
+      s_off[ncs] = acc;
+      for (int c = 0; c < ncs; ++c) goff[c] = s_off[c];
+      goff[ncs] = acc;
+      gtotal[0] = acc;
+      gtotal[1] = total;
+      gtotal[2] = ao;
+      __threadfence();
+    }
+  }
+  sync_ctas<CTAS>();
+  __threadfence();
+  const int total = gtotal[0];
+  const int total_lo = gtotal[1];
+  const int any_ovf = gtotal[2];
+  if (any_ovf || total < K || total_lo < K || nc > 512) {
+    if (cta == 0 && tid == 0) fallback[0] = 1;
+    sync_ctas<CTAS>();
+    return;
+  }
+
+  for (int c = cta + CTAS * warp; c < nc; c += CTAS * nwarps) {
+    const int n = min(__ldcg(&cnt_lo[c]), cap);
+    const int pos = __ldcg(&goff[c]);
+    int i = lane << 1;
+    for (; i + 1 < n; i += 64) {
+      const ulonglong2 v = *reinterpret_cast<const ulonglong2*>(
+          &slab[(size_t)c * cap + i]);
+      scratch[pos + i] = v.x;
+      scratch[pos + i + 1] = v.y;
+    }
+    if ((n & 1) && lane == 0) {
+      scratch[pos + n - 1] = __ldcg(&slab[(size_t)c * cap + n - 1]);
+    }
+  }
+  sync_ctas<CTAS>();
+  __threadfence();
+
+  int prefix = 0, prefix16 = 0, prefix24 = 0;
+  int remaining = 0, rem2 = 0, rem3 = 0;
+  for (int pass = 0; pass < 4; ++pass) {
+    for (int b = tid; b < kRadix; b += blockDim.x) s_hist[b] = 0;
+    __syncthreads();
+    const int shift = 24 - 8 * pass;
+    for (int i = cta * blockDim.x + tid; i < total; i += CTAS * blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      bool match = true;
+      if (pass == 1) match = ((key >> 24) == (uint32_t)prefix);
+      else if (pass == 2) match = ((key >> 16) == (uint32_t)prefix16);
+      else if (pass == 3) match = ((key >> 8) == (uint32_t)prefix24);
+      if (match) hist_inc(&s_hist[(key >> shift) & 0xFF]);
+    }
+    __syncthreads();
+    for (int b = tid; b < kRadix; b += blockDim.x) mhist[cta * kRadix + b] = s_hist[b];
+    __threadfence();
+    sync_ctas<CTAS>();
+    if (cta == 0) {
+      for (int b = tid; b < kRadix; b += blockDim.x) {
+        int s = 0;
+#pragma unroll
+        for (int r = 0; r < CTAS; ++r) s += mhist[r * kRadix + b];
+        s_hist[b] = s;
+      }
+      __syncthreads();
+      if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+      __syncthreads();
+      if (tid == 0) {
+        if (mctl[3]) {
+          const int target = (pass == 0 ? K : (pass == 1 ? remaining : (pass == 2 ? rem2 : rem3))) - 1;
+          const int b = find_bin(s_suffix, target);
+          if (b < 0) {
+            mctl[3] = 0;
+          } else {
+            mctl[0] = b;
+            mctl[1] = (pass == 0 ? K : (pass == 1 ? remaining : (pass == 2 ? rem2 : rem3))) - s_suffix[b + 1];
+            mctl[2] = 1;
+          }
+        }
+        __threadfence();
+      }
+    }
+    sync_ctas<CTAS>();
+    __threadfence();
+    if (!mctl[3]) continue;
+    const int b = mctl[0];
+    if (pass == 0) { prefix = b; remaining = mctl[1]; }
+    else if (pass == 1) { prefix16 = (prefix << 8) | b; rem2 = mctl[1]; }
+    else if (pass == 2) { prefix24 = (prefix16 << 8) | b; rem3 = mctl[1]; }
+    else if (pass == 3) { rem3 = mctl[1]; }
+  }
+  if (!mctl[3]) {
+    if (cta == 0 && tid == 0) fallback[0] = 1;
+    sync_ctas<CTAS>();
+    return;
+  }
+  const uint32_t threshold = ((uint32_t)prefix24 << 8) | (uint32_t)mctl[0];
+  const int tie_need = rem3;
+
+  for (int base_i = cta * blockDim.x; base_i < total; base_i += CTAS * blockDim.x) {
+    const int i = base_i + tid;
+    const bool act = i < total;
+    const unsigned long long e = act ? scratch[i] : 0ULL;
+    const uint32_t key = (uint32_t)(e >> 32);
+    const uint32_t idx = (uint32_t)e;
+    const bool gt = act && key > threshold;
+    const unsigned mask = __ballot_sync(0xffffffffu, gt);
+    if (mask != 0) {
+      const int leader = __ffs(mask) - 1;
+      int base = 0;
+      if (lane == leader) base = atomicAdd(gout_pos, __popc(mask));
+      base = __shfl_sync(0xffffffffu, base, leader);
+      if (gt) {
+        const int pos = base + __popc(mask & ((1u << lane) - 1u));
+        if (pos < K) out[pos] = (int)idx;
+      }
+    }
+    const bool eq = act && key == threshold;
+    const unsigned mask_eq = __ballot_sync(0xffffffffu, eq);
+    if (mask_eq != 0) {
+      const int leader = __ffs(mask_eq) - 1;
+      int base = 0;
+      if (lane == leader) base = atomicAdd(gtie_pos, __popc(mask_eq));
+      base = __shfl_sync(0xffffffffu, base, leader);
+      if (eq) {
+        const int tie = base + __popc(mask_eq & ((1u << lane) - 1u));
+        if (tie < tie_need) {
+          const int pos = atomicAdd(gout_pos, 1);
+          if (pos < K) out[pos] = (int)idx;
+        }
+      }
+    }
+  }
+  sync_ctas<CTAS>();
+  if (cta == 0 && tid == 0 && *gout_pos != K) fallback[0] = 1;
+  sync_ctas<CTAS>();
+}
+
+void run_ladder_cluster(
+    torch::Tensor scores, torch::Tensor out, torch::Tensor slab,
+    torch::Tensor cnt_lo, torch::Tensor cnt_hi, torch::Tensor ovf,
+    torch::Tensor arrival, torch::Tensor fallback, torch::Tensor dbg,
+    torch::Tensor scratch, torch::Tensor trace, torch::Tensor g_cursor,
+    torch::Tensor goff, torch::Tensor gtotal, torch::Tensor mhist,
+    torch::Tensor mctl, torch::Tensor gout_pos, torch::Tensor gtie_pos,
+    int64_t K, int64_t nc, int64_t cap, int64_t sample_step, int64_t block,
+    int64_t refine_ctas) {
+  const int L = (int)scores.size(1);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  static bool attr_set = false;
+  if (!attr_set) {
+    cudaFuncSetAttribute(topk_kernel_ladder,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kSampleFloats * 4);
+    attr_set = true;
+  }
+  topk_kernel_ladder<<<(int)nc, (int)block, kSampleFloats * 4, stream>>>(
+      scores.data_ptr<float>(), out.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(slab.data_ptr<int64_t>()),
+      cnt_lo.data_ptr<int>(), cnt_hi.data_ptr<int>(), ovf.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(arrival.data_ptr<int64_t>()),
+      fallback.data_ptr<int>(), dbg.data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(scratch.data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(trace.data_ptr<int64_t>()),
+      g_cursor.data_ptr<int>(), 0, 1, 1, L, (int)K, (int)nc, (int)cap,
+      (int)sample_step);
+  cudaError_t err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "ladder phase1 launch: ", cudaGetErrorString(err));
+
+  const auto sptr = reinterpret_cast<const unsigned long long*>(slab.data_ptr<int64_t>());
+  const auto cptr = cnt_lo.data_ptr<int>();
+  const auto optr = ovf.data_ptr<int>();
+  const auto scr = reinterpret_cast<unsigned long long*>(scratch.data_ptr<int64_t>());
+  const auto goptr = goff.data_ptr<int>();
+  const auto gtptr = gtotal.data_ptr<int>();
+  const auto mhptr = mhist.data_ptr<int>();
+  const auto mcptr = mctl.data_ptr<int>();
+  const auto gpptr = gout_pos.data_ptr<int>();
+  const auto tgptr = gtie_pos.data_ptr<int>();
+  const auto outptr = out.data_ptr<int>();
+  const auto fbptr = fallback.data_ptr<int>();
+
+  if (refine_ctas == 1) {
+    topk_kernel_ladder_refine<1><<<1, 1024, 0, stream>>>(
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)nc, (int)cap);
+    err = cudaGetLastError();
+  } else if (refine_ctas == 4) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(4, 1, 1);
+    cfg.blockDim = dim3(1024, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim = {4, 1, 1};
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    err = cudaLaunchKernelEx(
+        &cfg, topk_kernel_ladder_refine<4>,
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)nc, (int)cap);
+  } else {
+    TORCH_CHECK(false, "refine_ctas must be 1 or 4");
+  }
+  TORCH_CHECK(err == cudaSuccess, "ladder refine launch: ", cudaGetErrorString(err));
+  err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "ladder refine kernel: ", cudaGetErrorString(err));
+}
+
+}  // namespace topk_ladder
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fast_topk", &fast_topk_interface, "fast_topk");
+  m.def("fast_topk_sampled", &fast_topk_sampled_interface, "last-arrival multi-cluster top-k");
+  m.def("fast_topk_ladder", &topk_ladder::run_ladder, "16-bit ladder top-k");
+  m.def("fast_topk_ladder_cluster", &topk_ladder::run_ladder_cluster,
+        "ladder + cluster/plain exact refine");
   m.def("fast_topk_fb_small_k", &fast_topk_fb_small_k_interface,
         "fast_topk_fb_small_k");
   // Compatibility alias for the pre-refactor binding name.
