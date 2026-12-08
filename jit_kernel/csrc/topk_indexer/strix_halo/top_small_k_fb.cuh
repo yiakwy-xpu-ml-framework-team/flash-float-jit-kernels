@@ -18,7 +18,7 @@
 //      (no row max / sub / clamp pass),
 //   2. one full-row emit pass that writes everything above the coarse
 //      threshold and keeps the boundary bucket as compact uint32 indices.
-//      The first kFbSmallKCandCap candidates go to LDS; every candidate is
+//      The first kSmallKFbCandCap candidates go to LDS; every candidate is
 //      also written to a persistent global scratch buffer (2 * L uint64), so a
 //      boundary bucket bigger than LDS never needs a rescan and the selection
 //      stays exact for any distribution,
@@ -27,55 +27,47 @@
 //      caller does not need torch.sort.  `Sorted == false` compiles the sort
 //      out entirely.
 //
-// Portable CUDA + HIP: no clusters, no cooperative launch, no DSMEM.  On CUDA
-// the host dispatcher uses top_small_k for L <= 16384 and this kernel for
-// 16384 < L <= 200000; on gfx1151 the 144 KiB short-row LDS footprint does not
-// fit, so this kernel covers the whole B=1 / L <= 200000 range.  The
-// distributed 3-stage fallback (`strix_halo/topk_fb_harnessed.cuh`) remains
-// for B > 1, L > 200k, or k = 2048.
+// On gfx1151, top_small_k caches L keys in LDS (~144 KiB at L=16384), which
+// exceeds the 64 KiB LDS budget. top_small_k_fb keeps LDS fixed at ~48 KiB and
+// uses 2*L*8 B of HBM only for boundary-candidate spill, so it covers B=1,
+// L <= 200000.
 #pragma once
+
+#if defined(__HIP_PLATFORM_AMD__)
 
 #include <cstdint>
 #include <stdexcept>
 
+#include "hip_compat.cuh"
 #include "topk_common.cuh"
+#include "topk_trace_macros.h"
 
-namespace fb_small_k {
+namespace amdgpu {
 
-constexpr int kFbSmallKMaxL = 200000;
-constexpr int kFbSmallKThreads = 1024;
-constexpr int kFbSmallKRadix = topk_common::kRadix;
-constexpr int kFbSmallKWarpSize = topk_common::kWarpSize;
+constexpr int kSmallKFbMaxL = 200000;
+constexpr int kSmallKFbThreads = 1024;
+constexpr int kSmallKFbRadix = topk_common::kRadix;
+constexpr int kSmallKFbWarpSize = topk_common::kWarpSize;
 // Compact boundary-bucket indices kept in LDS (two ping-pong buffers).
 // 2 * 6144 * 4 B = 48 KiB, which fits the 64 KiB gfx1151 LDS together with
 // the reduced histogram/suffix.  Larger buckets use the global spill buffer.
-constexpr int kFbSmallKCandCap = 6144;
-constexpr int kFbSmallKHistCopies = kFbSmallKThreads / kFbSmallKWarpSize;
+constexpr int kSmallKFbCandCap = 6144;
+constexpr int kSmallKFbHistCopies = kSmallKFbThreads / kSmallKFbWarpSize;
 
 // Keep the algorithm's familiar names local to this namespace.
-constexpr int RADIX = kFbSmallKRadix;
-constexpr int WARP_SIZE = kFbSmallKWarpSize;
+constexpr int RADIX = kSmallKFbRadix;
+constexpr int WARP_SIZE = kSmallKFbWarpSize;
 
-static_assert(kFbSmallKThreads % WARP_SIZE == 0, "CTA must be whole waves");
-
-#if defined(__HIP_PLATFORM_AMD__)
-using fb_small_k_stream_t = hipStream_t;
-#else
-using fb_small_k_stream_t = cudaStream_t;
-#endif
-
-#ifndef FB_SMALL_K_PROFILE
-#define FB_SMALL_K_PROFILE 0
-#endif
+static_assert(kSmallKFbThreads % WARP_SIZE == 0, "CTA must be whole waves");
 
 // Coarse-key choice and residual-round depth are shared with the short path
 // in topk_common.cuh (TOPK_COMMON_COARSE_FP16, default ordered fp16 top byte).
-constexpr int kFbSmallKRefineRounds = topk_common::kRefineRounds;
-constexpr int kFbSmallKRefineShift = topk_common::kRefineShift;
+constexpr int kSmallKFbRefineRounds = topk_common::kRefineRounds;
+constexpr int kSmallKFbRefineShift = topk_common::kRefineShift;
 
-constexpr size_t fb_small_k_smem_bytes() {
-  const size_t cand = 2ull * kFbSmallKCandCap * sizeof(uint32_t);
-  const size_t hist = (size_t)kFbSmallKHistCopies * RADIX * sizeof(int);
+constexpr size_t small_k_fb_smem_bytes() {
+  const size_t cand = 2ull * kSmallKFbCandCap * sizeof(uint32_t);
+  const size_t hist = (size_t)kSmallKFbHistCopies * RADIX * sizeof(int);
   const size_t sort512 = (size_t)512 * sizeof(uint64_t);
   const size_t sort1024 = (size_t)1024 * sizeof(uint64_t);
   size_t m = cand > hist ? cand : hist;
@@ -84,30 +76,17 @@ constexpr size_t fb_small_k_smem_bytes() {
   return m;
 }
 
-__device__ __forceinline__ uint32_t fb_small_k_coarse_key(float x) {
-  return topk_common::coarse_key(x);
-}
-
-// Plain LDS atomics.  gfx11 has no native match_any (LLVM lowers it to a
-// compare/ballot loop, measured ~2x slower here), so there is no aggregation
-// knob in the portable path.
-__device__ __forceinline__ void fb_small_k_hist_add(
-    int* __restrict__ hist, int bin, int /*lane*/) {
-  topk_common::hist_inc(&hist[bin]);
-}
-
 // Persistent candidate spill, grow-only and process-global (B == 1, so only
 // one row can be in flight).  Each entry is (ordered-key << 32) | index, so the
 // large-bucket refinement reads it coalesced instead of gathering score[idx].
 // Allocated on the first call, never inside a CUDA/HIP graph capture.  Callers
-// must not run two fb_small_k launches concurrently on different streams (the
+// must not run two small_k_fb launches concurrently on different streams (the
 // same constraint as the 3-stage fallback scratch).
-inline uint64_t* fb_small_k_candidate_workspace(int length) {
+inline uint64_t* small_k_fb_candidate_workspace(int length) {
   static uint64_t* ws = nullptr;
   static size_t cap = 0;
   const size_t need = 2ull * (size_t)length;
   if (need > cap) {
-#if defined(__HIP_PLATFORM_AMD__)
     if (ws != nullptr) {
       hipFree(ws);
       ws = nullptr;
@@ -115,19 +94,8 @@ inline uint64_t* fb_small_k_candidate_workspace(int length) {
     }
     if (hipMalloc(reinterpret_cast<void**>(&ws), need * sizeof(uint64_t)) !=
         hipSuccess) {
-      throw std::runtime_error("fb_small_k topk: candidate workspace allocation failed");
+      throw std::runtime_error("small_k_fb topk: candidate workspace allocation failed");
     }
-#else
-    if (ws != nullptr) {
-      cudaFree(ws);
-      ws = nullptr;
-      cap = 0;
-    }
-    if (cudaMalloc(reinterpret_cast<void**>(&ws), need * sizeof(uint64_t)) !=
-        cudaSuccess) {
-      throw std::runtime_error("fb_small_k topk: candidate workspace allocation failed");
-    }
-#endif
     cap = need;
   }
   return ws;
@@ -139,7 +107,7 @@ inline uint64_t* fb_small_k_candidate_workspace(int length) {
 // final output order), which removes the gather from the Python adapter.
 // ---------------------------------------------------------------------------
 template <int TopK, bool Sorted>
-__global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
+__global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
     FastTopKParams params,
     int64_t* __restrict__ out64,
     float* __restrict__ values_out,
@@ -150,8 +118,8 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   const float* __restrict__ score =
       input + (row_starts == nullptr ? 0 : row_starts[0]);
   const int tx = threadIdx.x;
-  constexpr int BLOCK = kFbSmallKThreads;
-  constexpr int CAP = kFbSmallKCandCap;
+  constexpr int BLOCK = kSmallKFbThreads;
+  constexpr int CAP = kSmallKFbCandCap;
   const int lane = tx & (WARP_SIZE - 1);
   const int wave = tx / WARP_SIZE;
   __shared__ int s_hist[RADIX];
@@ -161,9 +129,6 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   __shared__ int s_num;
   __shared__ int s_next;
   __shared__ int s_fill;
-#if FB_SMALL_K_PROFILE
-  __shared__ unsigned long long p_t0, p_t1, p_t2, p_t3, p_t4;
-#endif
   extern __shared__ __align__(16) uint32_t s_arena[];
 
   // ---------------------------------------------------------------------
@@ -235,11 +200,17 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   // Pass 1: 8-bit coarse histogram of the raw monotonic float key.  One
   // private 256-bin copy per wave removes cross-wave LDS contention.
   // ---------------------------------------------------------------------
-#if FB_SMALL_K_PROFILE
-  if (tx == 0) p_t0 = clock64();
-#endif
+  TOPK_TRACE_DECL(hist);
+  TOPK_TRACE_DECL(suffix);
+  TOPK_TRACE_DECL(collect);
+  TOPK_TRACE_DECL(refine);
+  TOPK_TRACE_DECL(sort);
+  TOPK_TRACE_DECL(total);
+  TOPK_TRACE_BEGIN(total);
+  TOPK_TRACE_BEGIN(hist);
+
   int* s_hist_w = reinterpret_cast<int*>(s_arena);
-  for (int i = tx; i < kFbSmallKHistCopies * RADIX; i += BLOCK) {
+  for (int i = tx; i < kSmallKFbHistCopies * RADIX; i += BLOCK) {
     s_hist_w[i] = 0;
   }
   __syncthreads();
@@ -247,7 +218,7 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   {
     int* my_hist = s_hist_w + wave * RADIX;
     for_each_score([&](int /*idx*/, float v) {
-      fb_small_k_hist_add(my_hist, (int)fb_small_k_coarse_key(v), lane);
+      topk_common::hist_inc(&my_hist[(int)topk_common::coarse_key(v)]);
     });
   }
   __syncthreads();
@@ -255,12 +226,14 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   if (tx < RADIX) {
     int total = 0;
 #pragma unroll
-    for (int w = 0; w < kFbSmallKHistCopies; ++w) {
+    for (int w = 0; w < kSmallKFbHistCopies; ++w) {
       total += s_hist_w[w * RADIX + tx];
     }
     s_hist[tx] = total;
   }
   __syncthreads();
+  TOPK_TRACE_END(hist);
+  TOPK_TRACE_BEGIN(suffix);
 
   if (tx < WARP_SIZE) {
     topk_common::warp_suffix_sum_256(s_hist, s_suffix, lane);
@@ -273,9 +246,8 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   }
   __syncthreads();
   const int th_coarse = s_th_coarse;
-#if FB_SMALL_K_PROFILE
-  if (tx == 0) p_t1 = clock64();
-#endif
+  TOPK_TRACE_END(suffix);
+  TOPK_TRACE_BEGIN(collect);
 
   // ---------------------------------------------------------------------
   // Pass 2: stream the raw logits again.  Everything strictly above the
@@ -289,7 +261,7 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   __syncthreads();
 
   for_each_score([&](int idx, float v) {
-    const int bin = (int)fb_small_k_coarse_key(v);
+    const int bin = (int)topk_common::coarse_key(v);
     if (bin > th_coarse) {
       const int pos = atomicAdd(&s_fill, 1);
       if (pos < TopK) out[pos] = idx;
@@ -306,9 +278,8 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
   const int b0 = s_fill;    // number of picks strictly above the threshold
   const int rem = TopK - b0;
   const int n = s_num;
-#if FB_SMALL_K_PROFILE
-  if (tx == 0) p_t2 = clock64();
-#endif
+  TOPK_TRACE_END(collect);
+  TOPK_TRACE_BEGIN(refine);
 
   // Refine over compact candidate indices, one 8-bit key byte per round.
   // Small buckets keep only the index in LDS and recompute the key from the
@@ -326,9 +297,9 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
     int bb = b_in;
     int rr = rem_in;
     int cur = 0;
-    for (int round = 0; round < kFbSmallKRefineRounds && rr > 0 && nn > 0; ++round) {
+    for (int round = 0; round < kSmallKFbRefineRounds && rr > 0 && nn > 0; ++round) {
       auto* cand = cur == 0 ? buf0 : buf1;
-      const int shift = kFbSmallKRefineShift - (round << 3);
+      const int shift = kSmallKFbRefineShift - (round << 3);
 
       if (tx < RADIX) s_hist[tx] = 0;
       if (tx == 0) s_next = 0;
@@ -341,7 +312,7 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
         } else {
           ord = topk_common::ordered_float(score[cand[i]]);
         }
-        fb_small_k_hist_add(s_hist, (int)((ord >> shift) & 0xFF), lane);
+        topk_common::hist_inc(&s_hist[(int)((ord >> shift) & 0xFF)]);
       }
       __syncthreads();
 
@@ -429,12 +400,7 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
     refine_candidates(g_cand, g_cand + length, length, n, b0, rem);
   }
   __syncthreads();
-#if FB_SMALL_K_PROFILE
-  if (tx == 0) {
-    p_t3 = clock64();
-    p_t4 = p_t3;
-  }
-#endif
+  TOPK_TRACE_END(refine);
 
   // ---------------------------------------------------------------------
   // Final ordering.  The unsorted instantiation stops here (no bitonic, no
@@ -449,16 +415,18 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
       }
       if (out64 != nullptr) out64[tx] = static_cast<int64_t>(idx);
     }
-#if FB_SMALL_K_PROFILE
-    if (tx == 0) {
-      printf("[fb_small_k k=%d L=%d sorted=0] hist=%llu emit=%llu refine=%llu sort=%llu total=%llu ticks (n=%d b0=%d)\n",
-             TopK, length, p_t1 - p_t0, p_t2 - p_t1, p_t3 - p_t2,
-             p_t4 - p_t3, p_t4 - p_t0, n, b0);
-    }
+#if TOPK_TRACE
+    __syncthreads();
+    TOPK_TRACE_END(total);
+    TOPK_TRACE_REPORT("top_small_k_fb", TopK, length);
+    TOPK_TRACE_NOTE("  n=%d b0=%d\n", n, b0);
 #endif
     return;
   }
 
+#if TOPK_TRACE
+  TOPK_TRACE_BEGIN(sort);
+#endif
   uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena);
   if (tx < TopK) {
     const int idx = out[tx];
@@ -481,39 +449,52 @@ __global__ __launch_bounds__(kFbSmallKThreads) void topk_fb_small_k_kernel(
           ~static_cast<uint32_t>(s_sort[tx] >> 32));
     }
   }
-#if FB_SMALL_K_PROFILE
+#if TOPK_TRACE
+  TOPK_TRACE_END(sort);
   __syncthreads();
-  if (tx == 0) {
-    p_t4 = clock64();
-    printf("[fb_small_k k=%d L=%d sorted=1] hist=%llu emit=%llu refine=%llu sort=%llu total=%llu ticks (n=%d b0=%d)\n",
-           TopK, length, p_t1 - p_t0, p_t2 - p_t1, p_t3 - p_t2,
-           p_t4 - p_t3, p_t4 - p_t0, n, b0);
-  }
+  TOPK_TRACE_END(total);
+  TOPK_TRACE_REPORT("top_small_k_fb", TopK, length);
+  TOPK_TRACE_NOTE("  n=%d b0=%d\n", n, b0);
 #endif
 }
 
-template <int TopK, bool Sorted>
-inline void launch_topk_fb_small_k(
+// Same launch shape and semantics as the short-row
+// launch_topk_kernel_small_k: return false when this device/shape cannot run
+// the fallback, true after the kernel is enqueued.  The caller (the single
+// try_launch_b1_small_k dispatcher) tries the short kernel first, then this.
+template <int TopK, bool Sorted = false>
+inline bool launch_topk_small_k_fb(
     const FastTopKParams& params,
+    int B,
     int64_t* out64,
     float* values_out,
-    uint64_t* g_cand,
     cudaStream_t stream) {
-  constexpr size_t smem = fb_small_k_smem_bytes();
-  static const bool once = [] {
+  if (B != 1 || params.input_stride <= 0 ||
+      params.input_stride > kSmallKFbMaxL) {
+    return false;
+  }
+  const int width = static_cast<int>(params.input_stride);
+  uint64_t* g_cand = small_k_fb_candidate_workspace(width);
+  constexpr size_t smem = small_k_fb_smem_bytes();
+  static const bool smem_ok = [] {
     return cudaFuncSetAttribute(
-               &topk_fb_small_k_kernel<TopK, Sorted>,
+               &topk_small_k_fb_kernel<TopK, Sorted>,
                cudaFuncAttributeMaxDynamicSharedMemorySize,
                (int)smem) == cudaSuccess;
   }();
-  (void)once;
-  topk_fb_small_k_kernel<TopK, Sorted><<<1, kFbSmallKThreads, smem, stream>>>(
+  if (!smem_ok) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  topk_small_k_fb_kernel<TopK, Sorted><<<1, kSmallKFbThreads, smem, stream>>>(
       params, out64, values_out, g_cand);
+  return cudaGetLastError() == cudaSuccess;
 }
 
-// Returns false when the shape is outside this specialization; the caller
-// keeps the 3-stage fallback in that case.  `out64` may be nullptr.
-inline bool fast_topk_fb_small_k(
+// Minimal host gate for the AMD-only fallback.  The single cross-platform
+// dispatcher (try_launch_b1_small_k in topk_indexer_radix.cu) calls this after
+// the portable short-row launch fails or the row is too long.
+inline bool fast_topk_small_k_fb(
     const FastTopKParams& params,
     int64_t* out64,
     float* values_out,
@@ -522,24 +503,25 @@ inline bool fast_topk_fb_small_k(
     int L,
     bool sorted,
     cudaStream_t stream) {
-  if (B != 1 || L <= 0 || L > kFbSmallKMaxL) return false;
-  if (topk != 512 && topk != 1024) return false;
-  uint64_t* g_cand = fb_small_k_candidate_workspace(L);
+  if (B != 1 || L <= 0 || L > kSmallKFbMaxL) return false;
   if (topk == 512) {
-    if (sorted) {
-      launch_topk_fb_small_k<512, true>(params, out64, values_out, g_cand, stream);
-    } else {
-      launch_topk_fb_small_k<512, false>(params, out64, values_out, g_cand, stream);
-    }
-    return true;
+    return sorted
+        ? launch_topk_small_k_fb<512, true>(
+              params, B, out64, values_out, stream)
+        : launch_topk_small_k_fb<512, false>(
+              params, B, out64, values_out, stream);
   }
-  if (sorted) {
-    launch_topk_fb_small_k<1024, true>(params, out64, values_out, g_cand, stream);
-  } else {
-    launch_topk_fb_small_k<1024, false>(params, out64, values_out, g_cand, stream);
+  if (topk == 1024) {
+    return sorted
+        ? launch_topk_small_k_fb<1024, true>(
+              params, B, out64, values_out, stream)
+        : launch_topk_small_k_fb<1024, false>(
+              params, B, out64, values_out, stream);
   }
-  return true;
+  return false;
 }
 
-}  // namespace fb_small_k
+}  // namespace amdgpu
+
+#endif  // __HIP_PLATFORM_AMD__
 

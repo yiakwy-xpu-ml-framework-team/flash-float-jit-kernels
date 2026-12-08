@@ -30,51 +30,27 @@
 #include <stdexcept>
 
 #include "hip_compat.cuh"
+#include "topk_common.cuh"
 
-// AMDGPU adaptation of our distributed radix TopK (NoC fallback).
+// ROCm fallback for the CUDA cooperative kernel.  Grid barriers become kernel
+// boundaries; split-KV partials travel through a global workspace.
 //
-// The CUDA algorithm lives in fast_topk_split_kv_cuda_tl as one device function
-// that relies on cluster DSMEM / a cooperative grid barrier. On this device
-// those stages must be separate launches, so each kernel below is one stage of
-// that function (histogram -> threshold -> emit -> refine) bridged by HBM
-// scratch; the math and the RADIX / convert_to_uint8 helpers are shared.
+//   P1 (1 CTA/row):       coarse histogram + 256-bin suffix -> threshold/base/cursor
+//   P2 (grid B x splits): emit picks above threshold; collect boundary candidates
+//   P3 (1 CTA/row):       refine boundary candidates, one byte per round
 //
-//  > write partials on L2 scratch memory and reduce in one block
-//
-// gfx1151 has no thread-block clusters and reports
-// hipDeviceAttributeCooperativeLaunch == 0, therefore the algorithm turned
-// into three explicit launches, which keeps every phase testable and is
-// HIP-graph capturable:
-//
-//   P1  one CTA per row   8-bit histogram -> serial 256-bin suffix scan ->
-//                         threshold, base and cursors
-//   P2  grid (B, splits)  the only full-row pass: emit everything above the
-//                         threshold to its suffix position (global atomic
-//                         cursor), append the boundary bucket to candidates
-//   P3  one CTA per row   refine the candidates, one 8-bit digit per round
-//
-// It handles any row length, including L <= topk (identity selection).
+// L <= topk uses identity selection.
 namespace amdgpu {
 
 // RADIX / kThreadsPerBlock come from the CUDA translation unit; only the
 // refinement depth is AMDGPU-specific.
 constexpr int kRounds = 3;  // 8 + 3*8 = 32 bits of key precision
 
-// Same 8-bit monotonic key as the CUDA side (convert_to_uint8 /
-// convert_to_monotonic_8bit). The CUDA helper converts int -> uint8_t, so a
-// negative input wraps to a *high* key; CUDA callers always stay in the
-// [0,255] residual domain, while the AMDGPU entry also receives raw logits
-// (YuE2), so clamp the input before reusing the same mapping.
-__device__ __forceinline__ int key8(float v) {
-  return static_cast<int>(convert_to_uint8(fminf(fmaxf(v, 0.0f), 255.0f)));
-}
-
-// Next radix digit of a residual in [0, 256): the CUDA code spells this inline
-// as `(val - threshold_bin) * RADIX` inside fast_topk_split_kv_cuda_tl; it is
-// the same 8-bit mapping applied to the residual.
-__device__ __forceinline__ int digit8(float res) {
-  return static_cast<int>(convert_to_uint8(fminf(fmaxf(res, 0.0f), 255.0f)));
-}
+// The 8-bit legacy mapping now lives in topk_common.cuh.  The former local
+// key8/digit8 wrappers were removed; every call site below spells the canonical
+// topk_common::convert_to_uint8(clamp(x, 0, 255)) conversion directly.  The
+// residual int(x) domain is intentionally different from the raw monotonic key
+// used by the single-CTA small-k path.
 
 __global__ __launch_bounds__(kThreadsPerBlock) void reduce_histogram_threshold_single_hist(
     const FastTopKParams params, int topk, int32_t* __restrict__ threshold,
@@ -92,7 +68,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void reduce_histogram_threshold_s
   __syncthreads();
 
   for (int i = tx; i < len; i += kThreadsPerBlock) {
-    const int k = key8(x[i]);
+    const int k = static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(x[i], 0.0f), 255.0f)));
     atomicAdd(&s_hist[k], 1);
   }
   __syncthreads();
@@ -154,17 +130,17 @@ __global__ __launch_bounds__(kThreadsPerBlock) void local_histogram(
     const float4* b4 = reinterpret_cast<const float4*>(x + begin);
     for (int i = tx; i < nvec; i += kThreadsPerBlock) {
       const float4 v = b4[i];
-      atomicAdd(&s_hist[warp][key8(v.x)], 1);
-      atomicAdd(&s_hist[warp][key8(v.y)], 1);
-      atomicAdd(&s_hist[warp][key8(v.z)], 1);
-      atomicAdd(&s_hist[warp][key8(v.w)], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(v.x, 0.0f), 255.0f)))], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(v.y, 0.0f), 255.0f)))], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(v.z, 0.0f), 255.0f)))], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(v.w, 0.0f), 255.0f)))], 1);
     }
     for (int i = begin + (nvec << 2) + tx; i < end; i += kThreadsPerBlock) {
-      atomicAdd(&s_hist[warp][key8(x[i])], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(x[i], 0.0f), 255.0f)))], 1);
     }
   } else {
     for (int i = begin + tx; i < end; i += kThreadsPerBlock) {
-      atomicAdd(&s_hist[warp][key8(x[i])], 1);
+      atomicAdd(&s_hist[warp][static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(x[i], 0.0f), 255.0f)))], 1);
     }
   }
   __syncthreads();
@@ -239,7 +215,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void compact_indices(
   }
 
   auto emit_one = [&](int idx, float v) {
-    const int k = key8(v);
+    const int k = static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(v, 0.0f), 255.0f)));
     if (k > th) {
       const int pos = atomicAdd(&cursor[row * RADIX + k], 1);
       if (pos < topk) out[pos] = idx;
@@ -310,7 +286,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void refine_residual(
     __syncthreads();
 
     for (int i = tx; i < n; i += kThreadsPerBlock) {
-      atomicAdd(&s_hist[digit8(cur_v[i])], 1);
+      atomicAdd(&s_hist[static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(cur_v[i], 0.0f), 255.0f)))], 1);
     }
     __syncthreads();
 
@@ -350,7 +326,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void refine_residual(
     __syncthreads();
 
     for (int i = tx; i < n; i += kThreadsPerBlock) {
-      const int d = digit8(cur_v[i]);
+      const int d = static_cast<int>(topk_common::convert_to_uint8(fminf(fmaxf(cur_v[i], 0.0f), 255.0f)));
       if (d > th) {
         const int pos = atomicAdd(&s_cursor[d], 1);
         if (pos < topk) out[pos] = cur_i[i];

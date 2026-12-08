@@ -14,16 +14,19 @@ _IS_HIP = torch.version.hip is not None
 
 
 def _source_hash_flags() -> list[str]:
-    """Fingerprint every topk source/header so JIT caches rebuild on edits.
+    """Fingerprint every production topk source/header so JIT caches rebuild.
 
     tvm_ffi hashes only the translation unit passed to load_inline, and torch's
     staleness check used to glob top-level headers only.  Both silently reused
     stale modules after `strix_halo/*.cuh` edits on this WSL/ROCm box.
+
+    Only jit_kernel/csrc/topk_indexer/** is part of the production build;
+    benchmark-only wrappers are deliberately not referenced here.
     """
     digest = hashlib.sha256()
     root = KERNEL_PATH / "csrc" / "topk_indexer"
     for path in sorted(root.rglob("*")):
-        if path.suffix in (".cu", ".cuh", ".hip") and path.is_file():
+        if path.is_file() and path.suffix in (".cu", ".cuh", ".hip", ".h"):
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
     return [f"-DFLASH_FLOAT_TOPK_SRC_HASH=0x{digest.hexdigest()[:16]}"]
@@ -34,23 +37,30 @@ USE_TVM_FFI = os.environ.get("FLASH_FLOAT_TOPK_USE_TVM_FFI", "1") == "1"
 _SOURCE = str(KERNEL_PATH / "csrc" / "topk_indexer/topk_indexer_radix.cu")
 
 
-def fb_small_k_enabled() -> bool:
-    """Test flag for the B=1 long-row fallback small-k path (default off).
+def small_k_fb_enabled() -> bool:
+    """Test flag for the B=1 small-k fallback path (default off).
 
-    Canonical name is FLASH_FLOAT_TOPK_FB_SMALL_K; the pre-refactor
-    FLASH_FLOAT_TOPK_SINGLE_CTA is still honoured as an alias.
+    Canonical name is FLASH_FLOAT_TOPK_SMALL_K_FB.  The legacy
+    FLASH_FLOAT_TOPK_FB_SMALL_K and FLASH_FLOAT_TOPK_SINGLE_CTA names are still
+    honoured as aliases (first one set wins, canonical first).
     """
-    value = os.environ.get("FLASH_FLOAT_TOPK_FB_SMALL_K")
-    if value is None:
-        value = os.environ.get("FLASH_FLOAT_TOPK_SINGLE_CTA", "0")
-    return value == "1"
+    for name in (
+        "FLASH_FLOAT_TOPK_SMALL_K_FB",
+        "FLASH_FLOAT_TOPK_FB_SMALL_K",
+        "FLASH_FLOAT_TOPK_SINGLE_CTA",
+    ):
+        value = os.environ.get(name)
+        if value is not None:
+            return value == "1"
+    return False
 
 
-# Compatibility alias for the pre-refactor library API.
-single_cta_enabled = fb_small_k_enabled
+# Compatibility aliases for the previous library API names.
+fb_small_k_enabled = small_k_fb_enabled
+single_cta_enabled = small_k_fb_enabled
 
 
-def can_use_fb_small_k(score: torch.Tensor, topk: int) -> bool:
+def can_use_small_k_fb(score: torch.Tensor, topk: int) -> bool:
     """Shape gate shared by the library, the SGLang adapter and benchmarks."""
     return (
         score.dim() == 2
@@ -60,8 +70,9 @@ def can_use_fb_small_k(score: torch.Tensor, topk: int) -> bool:
     )
 
 
-# Compatibility alias for the pre-refactor library API.
-can_use_single_cta = can_use_fb_small_k
+# Compatibility aliases for the previous library API names.
+can_use_fb_small_k = can_use_small_k_fb
+can_use_single_cta = can_use_small_k_fb
 
 # NOTE (yiakwy) : pip-installed CUDA toolkits (nvidia/cu13) may ship an
 # nvcc whose version is newer than the toolkit headers (CUDA_VERSION).
@@ -87,8 +98,7 @@ if os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_CTA", "1") != "0":
     _small_k_cap = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_CAP")
     if _small_k_cap:
         _SMALL_K_FLAGS.append(f"-DSMALL_K_CAP={int(_small_k_cap)}")
-    if os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_PROFILE", "0") == "1":
-        _SMALL_K_FLAGS.append("-DSMALL_K_PROFILE=1")
+
 
 # Thread-count override (default kThreadsPerBlock=512).
 _THREADS_FLAGS = []
@@ -96,10 +106,16 @@ _threads = os.environ.get("FLASH_FLOAT_TOPK_THREADS")
 if _threads:
     _THREADS_FLAGS = [f"-DTOPK_NUM_THREADS={int(_threads)}"]
 
-# Debug timing for the fb_small_k long-row fallback.
-_PROFILE_FLAGS = []
-if os.environ.get("FLASH_FLOAT_TOPK_PROFILE", "0") == "1":
-    _PROFILE_FLAGS = ["-DFB_SMALL_K_PROFILE=1"]
+# Compile-time stage tracing shared by both small-k kernels.  Disabled by
+# default; enabling it compiles the clocks/printf in, otherwise they vanish.
+_TRACE_FLAGS = []
+if (
+    os.environ.get("FLASH_FLOAT_TOPK_PROFILE", "0") == "1"
+    or os.environ.get("TOPK_TRACE", "0") == "1"
+    or os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_PROFILE", "0") == "1"
+):
+    _TRACE_FLAGS = ["-DTOPK_TRACE=1"]
+
 
 # Coarse-key variant: default is the dsv4-style ordered fp16 top byte.
 # FLASH_FLOAT_TOPK_COARSE_FLOAT32=1 compiles the literal float32 top byte +
@@ -114,7 +130,7 @@ common_cuda_flags = (
     + _SPLIT_FLAGS
     + _SMALL_K_FLAGS
     + _THREADS_FLAGS
-    + _PROFILE_FLAGS
+    + _TRACE_FLAGS
     + _COARSE_FLAGS
     + _source_hash_flags()
 )
@@ -150,7 +166,7 @@ def _hip_flags():
         f"{rocm_dev_include}/thrust/complex.h"
     ):
         flags.append(f"-I{rocm_dev_include}")
-    return flags + _CAND_FLAGS + _SPLIT_FLAGS + _SMALL_K_FLAGS + _THREADS_FLAGS + _PROFILE_FLAGS + _COARSE_FLAGS + _source_hash_flags()
+    return flags + _CAND_FLAGS + _SPLIT_FLAGS + _SMALL_K_FLAGS + _THREADS_FLAGS + _TRACE_FLAGS + _COARSE_FLAGS + _source_hash_flags()
 
 
 def _tvm_ffi_flags():
@@ -163,7 +179,7 @@ def _tvm_ffi_flags():
         + _SPLIT_FLAGS
         + _SMALL_K_FLAGS
         + _THREADS_FLAGS
-        + _PROFILE_FLAGS
+        + _TRACE_FLAGS
         + _COARSE_FLAGS
         + _source_hash_flags()
         + [f"-I{KERNEL_PATH / 'csrc' / 'topk_indexer'}"]
@@ -261,6 +277,19 @@ def _jit_fast_topk_v3_module():
     )
 
 
+_EMPTY_TENSORS: dict = {}
+
+
+def _empty_tensor(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Reuse 0-element TVM-FFI placeholders; avoid per-call allocation."""
+    key = (dtype, device.type, device.index)
+    tensor = _EMPTY_TENSORS.get(key)
+    if tensor is None:
+        tensor = torch.empty(0, dtype=dtype, device=device)
+        _EMPTY_TENSORS[key] = tensor
+    return tensor
+
+
 def fast_topk_v3(
     score: torch.Tensor,
     lengths: torch.Tensor,
@@ -272,6 +301,7 @@ def fast_topk_v3(
     fb_small_k: Optional[bool] = None,
     single_cta: Optional[bool] = None,
     out64: Optional[torch.Tensor] = None,
+    small_k_fb: Optional[bool] = None,
 ) -> torch.Tensor:
     """
     Get the topk indices of the score tensor.
@@ -299,10 +329,12 @@ def fast_topk_v3(
         values: optional (B, topk) float32 destination. When provided, the raw
             values are written in the same order as the returned indices. The
             fallback kernel fuses this (no gather).
-        fb_small_k: None = follow FLASH_FLOAT_TOPK_FB_SMALL_K (which falls back
-            to the legacy FLASH_FLOAT_TOPK_SINGLE_CTA alias, default off),
-            True/False = force/disable the path for this call.
-        single_cta: compatibility alias for ``fb_small_k``.
+        small_k_fb: None = follow FLASH_FLOAT_TOPK_SMALL_K_FB (which falls
+            back to the FLASH_FLOAT_TOPK_FB_SMALL_K and legacy
+            FLASH_FLOAT_TOPK_SINGLE_CTA aliases, default off), True/False =
+            force/disable the small-k fallback path for this call.
+        fb_small_k: compatibility alias for ``small_k_fb``.
+        single_cta: compatibility alias for ``small_k_fb``.
         out64: optional (B, topk) int64 destination. When provided, the
             fallback kernel writes the indices as int64 directly, avoiding a
             separate int32->int64 copy kernel. Ignored by the legacy path.
@@ -331,36 +363,40 @@ def fast_topk_v3(
         topk_indices = out
 
     module = _jit_fast_topk_v3_module()
-    if fb_small_k is not None:
-        use_fb = bool(fb_small_k)
+    if small_k_fb is not None:
+        use_small_k_fb = bool(small_k_fb)
+    elif fb_small_k is not None:
+        use_small_k_fb = bool(fb_small_k)
     elif single_cta is not None:
-        use_fb = bool(single_cta)
+        use_small_k_fb = bool(single_cta)
     else:
-        use_fb = fb_small_k_enabled()
-    fb_entry = getattr(module, "fast_topk_fb_small_k", None)
-    if fb_entry is None:
-        # Pre-refactor module name.
-        fb_entry = getattr(module, "fast_topk_single_cta", None)
-    use_fb = use_fb and can_use_fb_small_k(score, topk) and fb_entry is not None
+        use_small_k_fb = small_k_fb_enabled()
+    use_small_k_fb = use_small_k_fb and can_use_small_k_fb(score, topk)
 
-    if use_fb:
-        if USE_TVM_FFI:
-            rs = (
-                row_starts
-                if row_starts is not None
-                else torch.empty(0, dtype=torch.int32, device=score.device)
-            )
-            values_arg = (
-                values
-                if values is not None
-                else torch.empty(0, dtype=torch.float32, device=score.device)
-            )
-            out64_arg = (
-                out64
-                if out64 is not None
-                else torch.empty(0, dtype=torch.int64, device=score.device)
-            )
-            fb_entry(
+    if USE_TVM_FFI:
+        rs = (
+            row_starts
+            if row_starts is not None
+            else _empty_tensor(torch.int32, score.device)
+        )
+        values_arg = (
+            values
+            if values is not None
+            else _empty_tensor(torch.float32, score.device)
+        )
+        out64_arg = (
+            out64
+            if out64 is not None
+            else _empty_tensor(torch.int64, score.device)
+        )
+
+    # One canonical module entry: it runs the small-k dispatcher (short then fb)
+    # when requested and eligible, otherwise the legacy 3-stage/distributed
+    # kernel.  It returns True when the small-k kernel wrote sorted/values/out64,
+    # False when the legacy path ran (then Python applies gather/sort below).
+    if USE_TVM_FFI:
+        launched = bool(
+            module.fast_topk(
                 score,
                 topk_indices,
                 out64_arg,
@@ -369,34 +405,24 @@ def fast_topk_v3(
                 rs,
                 int(row_starts is not None),
                 int(sorted),
+                int(use_small_k_fb),
                 torch.cuda.current_stream().cuda_stream,
             )
-        else:
-            fb_entry(
-                score, topk_indices, out64, values, lengths, row_starts, bool(sorted)
-            )
-        return topk_indices
-
-    if USE_TVM_FFI:
-        rs = (
-            row_starts
-            if row_starts is not None
-            else torch.empty(0, dtype=torch.int32, device=score.device)
-        )
-        module.fast_topk(
-            score,
-            topk_indices,
-            lengths,
-            rs,
-            int(row_starts is not None),
-            torch.cuda.current_stream().cuda_stream,
         )
     else:
-        module.fast_topk(score, topk_indices, lengths, row_starts)
-
-    if not sorted:
-        if values is not None:
-            torch.gather(score, 1, topk_indices.long(), out=values)
+        launched = bool(
+            module.fast_topk(
+                score,
+                topk_indices,
+                out64,
+                values,
+                lengths,
+                row_starts,
+                bool(sorted),
+                bool(use_small_k_fb),
+            )
+        )
+    if launched:
         return topk_indices
 
     # Portable fallback: the 3-stage kernel does not write value-sorted output.
@@ -408,3 +434,13 @@ def fast_topk_v3(
     if values is not None:
         values.copy_(sorted_vals)
     return topk_indices
+
+
+def fast_topk_small_k_fb(score, lengths, topk, **kwargs):
+    """Convenience wrapper: ``fast_topk_v3(..., small_k_fb=True)``."""
+    kwargs.setdefault("small_k_fb", True)
+    return fast_topk_v3(score, lengths, topk, **kwargs)
+
+
+# Compatibility aliases for the previous helper name.
+fast_topk_fb_small_k = fast_topk_small_k_fb

@@ -4,6 +4,8 @@
 // HARNESSED COPY of fast_topk_split_kv_cuda_tl<TopK> (same multi-cluster NoC
 // design). Optimizations for small k (512/1024) are applied in this copy only.
 // ---------------------------------------------------------------------------
+#include "topk_common.cuh"
+
 template <int TopK>
 __device__ void fast_topk_split_kv_cuda_tl_harnessed(
     const float* __restrict__ input,
@@ -99,7 +101,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
   __syncthreads();
 
   for (unsigned int idx = start_offset + tx; idx < end_offset; idx += BLOCK_SIZE) {
-    const auto bin = convert_to_uint8(input[idx + row_start]);
+    const auto bin = topk_common::convert_to_uint8(input[idx + row_start]);
     const auto& _idx = idx - start_offset;
     if (_idx < MAX_BIN_CACHE) {
       bin_cache[_idx] = bin;
@@ -141,7 +143,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
   if (global_remainder == 0) {
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
-      // int bin = convert_to_uint8(input[idx + row_start]);
+      // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
   
       const auto& _idx = idx - start_offset;
       int bin;
@@ -149,7 +151,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
       if (_idx < MAX_BIN_CACHE) {
         bin = bin_cache[_idx];
       } else {
-        bin = convert_to_uint8(input[idx + row_start]);
+        bin = topk_common::convert_to_uint8(input[idx + row_start]);
       }
   
       if (bin > threshold_bin) {
@@ -172,7 +174,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
     __syncthreads();
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
-      // int bin = convert_to_uint8(input[idx + row_start]);
+      // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
   
       const auto& _idx = idx - start_offset;
       int bin;
@@ -192,7 +194,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
         } else if (bin == threshold_bin) {
           Tval val = input[idx + row_start];
           Tval val_scale = (val - threshold_bin) * RADIX;
-          const auto sub_bin = convert_to_uint8(val_scale);
+          const auto sub_bin = topk_common::convert_to_uint8(val_scale);
 
           const unsigned int pos = ::atomicAdd(&s_num_input[0], 1);
           if (pos < SMEM_INPUT_SIZE) {
@@ -205,7 +207,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
         }
       } else {
         Tval val = input[idx + row_start];
-        bin = convert_to_uint8(val);
+        bin = topk_common::convert_to_uint8(val);
 
         if (bin > threshold_bin) {
           int local_pos = atomicAdd(&s_write_ptr, 1);
@@ -216,7 +218,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
           }
         } else if (bin == threshold_bin){
           Tval val_scale = (val - threshold_bin) * RADIX;
-          const auto sub_bin = convert_to_uint8(val_scale);
+          const auto sub_bin = topk_common::convert_to_uint8(val_scale);
 
           const unsigned int pos = ::atomicAdd(&s_num_input[0], 1);
           if (pos < SMEM_INPUT_SIZE) {
@@ -321,7 +323,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
           } else if (bin == next_threshold_bin) {
             Tval val = s_in_cur[0][idx];
             Tval val_scale = (val - next_threshold_bin) * RADIX;
-            const auto sub_bin = convert_to_uint8(val_scale);
+            const auto sub_bin = topk_common::convert_to_uint8(val_scale);
 
             const unsigned int pos = ::atomicAdd(&s_num_input[0], 1);
             if (pos < SMEM_INPUT_SIZE) {

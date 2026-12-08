@@ -15,22 +15,31 @@ default             correctness matrix first, then the perf table
 Correctness matrix (B=1 unless noted):
   L=1024/65536/184832/200000, k=100/512/1024, gaussian/logits/residual
   * torch.topk reference
-  * raw fb_small_k (value-sorted, exact values, int32 + int64 output)
-  * unsorted fb_small_k selection
+  * raw small_k_fb (value-sorted, exact values, int32 + int64 output)
+  * unsorted small_k_fb selection
   * legacy 3-stage fast_topk_v3 on the shifted domain
   * SGLang fast_topk_amdgpu adapter, if importable
   * row_starts window, L<TopK padding, B>1 and k=2048 fallbacks, HIP graph
 
 Perf table:
-  torch.topk, legacy fast_topk_v3, strix_halo BatchedTopk, fb_small_k raw,
-  fb_small_k through the SGLang adapter (when available).
+  torch.topk, legacy fast_topk_v3, strix_halo BatchedTopk, small_k_fb raw,
+  small_k_fb through the SGLang adapter (when available).
 
 Harness tunables (read once per process, hence one subprocess per config):
   FLASH_FLOAT_TOPK_AMDGPU_SPLITS=N       multi-block split count (0 = auto)
   FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST=1  single-CTA histogram
-  FLASH_FLOAT_TOPK_FB_SMALL_K=1          B=1 fallback small-k path
+  FLASH_FLOAT_TOPK_SMALL_K_FB=1          B=1 small-k fallback path
+                                          (FB_SMALL_K / SINGLE_CTA aliases)
   FLASH_FLOAT_TOPK_BENCH_SORTED=1        value-sorted output
   FLASH_FLOAT_TOPK_BENCH_DIST=...        residual | gaussian | logits
+
+Stage tracing: FLASH_FLOAT_TOPK_PROFILE=1 (or TOPK_TRACE=1) compiles
+jit_kernel/csrc/topk_indexer/topk_trace_macros.h and prints aligned
+hist/suffix/collect/refine/sort/total ticks for both small-k kernels.  The
+benchmark/viz wrapper is not part of the production build; when iterating on
+compiled sources use FLASH_FLOAT_TOPK_FORCE_BUILD=1 (torch) or clear the
+tvm-ffi cache.  Edits to the production macro header are already hashed by
+the JIT source fingerprint.
 
 Usage
 -----
@@ -39,7 +48,7 @@ Usage
   python benchmark/bench_strix_halo_topk.py --bench-only --bs 1,8 \
       --seq-lens 65536,184832 --ks 512,1024 --dist gaussian,logits
   python benchmark/bench_strix_halo_topk.py --harness --splits 0 --hist multi \
-      --sorted 1 --fb-small-k 1 --dist gaussian
+      --sorted 1 --small-k-fb 1 --dist gaussian
 """
 from __future__ import annotations
 
@@ -60,9 +69,9 @@ import torch  # noqa: E402
 
 from jit_kernel.sched.strix_halo import BatchedTopk  # noqa: E402
 from jit_kernel.topk_indexer import (  # noqa: E402
-    can_use_fb_small_k,
+    can_use_small_k_fb,
     fast_topk_v3,
-    fb_small_k_enabled,
+    small_k_fb_enabled,
 )
 
 SEED = 42
@@ -140,17 +149,17 @@ def load_sglang_adapter():
 
 
 def adapter_topk(adapter, score, k):
-    old = os.environ.get("FLASH_FLOAT_TOPK_FB_SMALL_K")
-    os.environ["FLASH_FLOAT_TOPK_FB_SMALL_K"] = "1"
+    old = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
+    os.environ["FLASH_FLOAT_TOPK_SMALL_K_FB"] = "1"
     try:
         return adapter.topk(
             score, k, sorted=True, indices_type=torch.int64, return_value=True
         )
     finally:
         if old is None:
-            os.environ.pop("FLASH_FLOAT_TOPK_FB_SMALL_K", None)
+            os.environ.pop("FLASH_FLOAT_TOPK_SMALL_K_FB", None)
         else:
-            os.environ["FLASH_FLOAT_TOPK_FB_SMALL_K"] = old
+            os.environ["FLASH_FLOAT_TOPK_SMALL_K_FB"] = old
 
 
 # ---------------------------------------------------------------------------
@@ -195,22 +204,22 @@ def matrix_fb_raw(B, L, k, dist, min_overlap):
     out = torch.full((B, kp), -1, dtype=torch.int32, device="cuda")
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
     fast_topk_v3(
-        score, lengths, kp, out=out, sorted=True, values=vals, fb_small_k=True
+        score, lengths, kp, out=out, sorted=True, values=vals, small_k_fb=True
     )
     torch.cuda.synchronize()
     ok = check_sorted(
-        f"fb_small_k raw {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
+        f"small_k_fb raw {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
         k, min_overlap,
     )
-    if B == 1 and can_use_fb_small_k(score, kp):
+    if B == 1 and can_use_small_k_fb(score, kp):
         out64 = torch.full((B, kp), -1, dtype=torch.int64, device="cuda")
         fast_topk_v3(
             score, lengths, kp, out=out, out64=out64, sorted=True,
-            values=vals, fb_small_k=True,
+            values=vals, small_k_fb=True,
         )
         torch.cuda.synchronize()
         ok &= check_sorted(
-            f"fb_small_k out64 {dist} L={L} k={k}", out64, vals, ref_v, ref_i,
+            f"small_k_fb out64 {dist} L={L} k={k}", out64, vals, ref_v, ref_i,
             k, min_overlap,
         )
     return ok
@@ -224,12 +233,12 @@ def matrix_fb_unsorted(B, L, k, dist, min_overlap):
     out = torch.full((B, kp), -1, dtype=torch.int32, device="cuda")
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
     fast_topk_v3(
-        score, lengths, kp, out=out, sorted=False, values=vals, fb_small_k=True
+        score, lengths, kp, out=out, sorted=False, values=vals, small_k_fb=True
     )
     torch.cuda.synchronize()
     vals_ok = torch.equal(vals, torch.gather(score, 1, out.long()))
     ok = check_selection(
-        f"fb_small_k unsorted {dist} B={B} L={L} k={k}", out, ref_i,
+        f"small_k_fb unsorted {dist} B={B} L={L} k={k}", out, ref_i,
         min_overlap, f"vals={vals_ok}",
     )
     return ok and vals_ok
@@ -245,7 +254,7 @@ def matrix_legacy(B, L, k, dist, min_overlap, sorted_flag=False):
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
     fast_topk_v3(
         norm, lengths, kp, out=out, sorted=sorted_flag,
-        values=vals if sorted_flag else None, fb_small_k=False,
+        values=vals if sorted_flag else None, small_k_fb=False,
     )
     torch.cuda.synchronize()
     if sorted_flag:
@@ -275,7 +284,7 @@ def matrix_adapter(adapter, B, L, k, dist, min_overlap):
     vals, out = adapter_topk(adapter, score, k)
     torch.cuda.synchronize()
     return check_sorted(
-        f"adapter fb {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
+        f"adapter skfb {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
         k, min_overlap,
     )
 
@@ -289,14 +298,14 @@ def matrix_row_starts(min_overlap):
     vals = torch.empty((1, k), dtype=torch.float32, device="cuda")
     fast_topk_v3(
         score, lengths, k, row_starts=rs, out=out, sorted=True,
-        values=vals, fb_small_k=True,
+        values=vals, small_k_fb=True,
     )
     torch.cuda.synchronize()
     ref_v, ref_i = score[0, 12345 : 12345 + L].topk(k)
     ov = overlap(out, ref_i.unsqueeze(0))
     ok = ov >= min_overlap and torch.equal(vals[0], ref_v)
     print(
-        f"{'PASS' if ok else 'FAIL'} {'fb_small_k row_starts':<38} "
+        f"{'PASS' if ok else 'FAIL'} {'small_k_fb row_starts':<38} "
         f"ov={ov:.5f} vals={torch.equal(vals[0], ref_v)}",
         flush=True,
     )
@@ -314,7 +323,7 @@ def matrix_short(min_overlap):
         vals = torch.empty((1, kp), dtype=torch.float32, device="cuda")
         fast_topk_v3(
             score, lengths, kp, out=out, sorted=sorted_flag, values=vals,
-            fb_small_k=True,
+            small_k_fb=True,
         )
         torch.cuda.synchronize()
         neg = int((out < 0).sum())
@@ -332,7 +341,7 @@ def matrix_short(min_overlap):
         ok &= case_ok
         print(
             f"{'PASS' if case_ok else 'FAIL'} "
-            f"fb_small_k L<TopK sorted={sorted_flag}  neg={neg} "
+            f"small_k_fb L<TopK sorted={sorted_flag}  neg={neg} "
             f"vals={vals_ok} pad={pad_ok} order={order_ok}",
             flush=True,
         )
@@ -349,7 +358,7 @@ def matrix_graph(min_overlap):
     def run():
         fast_topk_v3(
             score, lengths, k, out=out, sorted=True, values=vals,
-            fb_small_k=True,
+            small_k_fb=True,
         )
 
     run()
@@ -364,7 +373,7 @@ def matrix_graph(min_overlap):
     ov = overlap(out, ref_i)
     ok = ov >= min_overlap and torch.equal(vals, ref_v)
     print(
-        f"{'PASS' if ok else 'FAIL'} {'fb_small_k hip_graph':<38} "
+        f"{'PASS' if ok else 'FAIL'} {'small_k_fb hip_graph':<38} "
         f"ov={ov:.5f}",
         flush=True,
     )
@@ -455,15 +464,15 @@ def bench_one(B, L, k, dist, batch, iters, adapter):
 
     t_torch = ms_per_call(lambda: raw.topk(k, dim=1), iters)
     t_legacy = ms_per_call(
-        lambda: fast_topk_v3(norm, lengths, kp, out=out, fb_small_k=False), iters
+        lambda: fast_topk_v3(norm, lengths, kp, out=out, small_k_fb=False), iters
     )
     t_sched = ms_per_call(sched.run, iters, inner=batch)
     t_fb = float("nan")
-    if B == 1 and can_use_fb_small_k(raw, kp):
+    if B == 1 and can_use_small_k_fb(raw, kp):
         t_fb = ms_per_call(
             lambda: fast_topk_v3(
                 raw, lengths, kp, out=out, sorted=True, values=vals,
-                fb_small_k=True,
+                small_k_fb=True,
             ),
             iters,
         )
@@ -479,7 +488,7 @@ def bench_one(B, L, k, dist, batch, iters, adapter):
 def run_perf(bs_list, lens, ks, dists, batch, iters, adapter) -> None:
     header = (
         f"{'dist':<9} {'B':>3} {'L':>7} {'k':>5} {'torch':>8} {'3stage':>8} "
-        f"{'strix':>8} {'fb_raw':>8} {'adapter':>8} {'torch/fb':>9}"
+        f"{'strix':>8} {'skfb_raw':>9} {'adapter':>8} {'torch/skfb':>11}"
     )
     print("\n" + "=" * len(header))
     print("Per-call GPU time (ms, event burst); strix_halo divides a batch replay")
@@ -505,7 +514,11 @@ def run_perf(bs_list, lens, ks, dists, batch, iters, adapter) -> None:
 # ---------------------------------------------------------------------------
 def harness_worker() -> int:
     sorted_out = os.environ.get("FLASH_FLOAT_TOPK_BENCH_SORTED", "0") == "1"
-    fb_env = os.environ.get("FLASH_FLOAT_TOPK_FB_SMALL_K")
+    fb_env = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
+    if fb_env is None:
+        fb_env = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
+    if fb_env is None:
+        fb_env = os.environ.get("FLASH_FLOAT_TOPK_FB_SMALL_K")
     if fb_env is None:
         fb_env = os.environ.get("FLASH_FLOAT_TOPK_SINGLE_CTA", "0")
     fb_env = fb_env == "1"
@@ -517,18 +530,18 @@ def harness_worker() -> int:
         lengths = make_lengths(B, L)
         out = torch.empty((B, k), dtype=torch.int32, device="cuda")
         vals = torch.empty((B, k), dtype=torch.float32, device="cuda")
-        use_fb = fb_env and can_use_fb_small_k(raw, k)
+        use_small_k_fb = fb_env and can_use_small_k_fb(raw, k)
 
         def call():
-            if use_fb:
+            if use_small_k_fb:
                 fast_topk_v3(
                     raw, lengths, k, out=out, sorted=sorted_out,
-                    values=vals if sorted_out else None, fb_small_k=True,
+                    values=vals if sorted_out else None, small_k_fb=True,
                 )
             else:
                 fast_topk_v3(
                     norm, lengths, k, out=out, sorted=sorted_out,
-                    values=vals if sorted_out else None, fb_small_k=False,
+                    values=vals if sorted_out else None, small_k_fb=False,
                 )
 
         call()
@@ -537,13 +550,13 @@ def harness_worker() -> int:
         ov = overlap(out, ref.indices)
         neg = int((out < 0).sum())
         sorted_ok = bool(torch.all(vals[:, 1:] <= vals[:, :-1])) if sorted_out else True
-        vals_src = raw if use_fb else norm
+        vals_src = raw if use_small_k_fb else norm
         vals_ok = (
             torch.equal(vals, torch.gather(vals_src, 1, out.long()))
             if sorted_out
             else True
         )
-        ok = neg == 0 and ov >= (0.999 if use_fb else 0.99) and sorted_ok and vals_ok
+        ok = neg == 0 and ov >= (0.999 if use_small_k_fb else 0.99) and sorted_ok and vals_ok
         for _ in range(5):
             call()
         torch.cuda.synchronize()
@@ -558,8 +571,8 @@ def harness_worker() -> int:
         print(
             json.dumps(
                 dict(
-                    B=B, L=L, k=k, sorted=sorted_out, fb_small_k=use_fb,
-                    fb_small_k_env=fb_env, dist=dist, ok=ok, overlap=ov,
+                    B=B, L=L, k=k, sorted=sorted_out, small_k_fb=use_small_k_fb,
+                    small_k_fb_env=fb_env, dist=dist, ok=ok, overlap=ov,
                     neg=neg, sorted_ok=sorted_ok, vals_ok=vals_ok, ms=ms,
                     splits=os.environ.get("FLASH_FLOAT_TOPK_AMDGPU_SPLITS", "auto"),
                     hist="single"
@@ -579,6 +592,7 @@ def run_worker(env_overrides: dict) -> list[dict]:
         "FLASH_FLOAT_TOPK_AMDGPU_SPLITS",
         "FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST",
         "FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK",
+        "FLASH_FLOAT_TOPK_SMALL_K_FB",
         "FLASH_FLOAT_TOPK_FB_SMALL_K",
         "FLASH_FLOAT_TOPK_SINGLE_CTA",
         "FLASH_FLOAT_TOPK_BENCH_SORTED",
@@ -621,14 +635,14 @@ def run_harness(args) -> int:
             }
         )
     for sorted_ in args.sorted.split(","):
-        if args.fb_small_k == "0":
+        if args.small_k_fb == "0":
             break
         configs.append(
             {
-                "FLASH_FLOAT_TOPK_FB_SMALL_K": "1",
+                "FLASH_FLOAT_TOPK_SMALL_K_FB": "1",
                 "FLASH_FLOAT_TOPK_BENCH_SORTED": sorted_,
                 "FLASH_FLOAT_TOPK_BENCH_DIST": harness_dist,
-                "_label": f"fb_small_k=1    sort={sorted_}",
+                "_label": f"small_k_fb=1   sort={sorted_}",
             }
         )
     # Baseline = legacy 3-stage with default splits/hist.
@@ -674,7 +688,7 @@ def run_harness(args) -> int:
             print(f"{B:>4} {L:>8} {K:>5} {int(s):>4} {'NO VERIFIED CONFIG':<30}")
             continue
         label, r = best
-        if r.get("fb_small_k_env") and not r.get("fb_small_k"):
+        if r.get("small_k_fb_env") and not r.get("small_k_fb"):
             label += " (fb)"
         base = baseline.get((B, L, K, s))
         base_ms = base["ms"] if base else float("nan")
@@ -710,7 +724,8 @@ def main() -> int:
     ap.add_argument("--splits", default="0,8,16,32")
     ap.add_argument("--hist", default="multi,single")
     ap.add_argument("--sorted", default="0,1")
-    ap.add_argument("--fb-small-k", "--single-cta", dest="fb_small_k", default="0,1")
+    ap.add_argument("--small-k-fb", "--fb-small-k", "--single-cta",
+                    dest="small_k_fb", default="0,1")
     args = ap.parse_args()
 
     if args.worker:
@@ -726,7 +741,7 @@ def main() -> int:
     print(
         f"[bench] torch {torch.__version__} hip={torch.version.hip} "
         f"device={torch.cuda.get_device_name(0)} "
-        f"fb_small_k_env={fb_small_k_enabled()}"
+        f"small_k_fb_env={small_k_fb_enabled()}"
     )
     adapter = load_sglang_adapter()
     ok = True

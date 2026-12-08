@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable CUDA + HIP helpers shared by the two single-CTA small-k paths:
 //   * top_small_k.cuh                 L <= SMALL_K_MAX_L (16384), fully cached in LDS
-//   * strix_halo/topk_fb_small_k.cuh  16384 < L <= 200000, partially cached in LDS,
+//   * strix_halo/top_small_k_fb.cuh  16384 < L <= 200000, partially cached in LDS,
 //                                     streaming when data does not fit LDS
 //
 // Everything here must compile with nvcc and hipcc: no cluster/NoC, no
@@ -84,10 +84,10 @@ __device__ __forceinline__ float unordered_float(uint32_t ord) {
   return __uint_as_float(bits);
 }
 
-// Top 8 bits of the ordered fp16 key: sign + 5 exponent + 2 mantissa bits,
-// four bins per octave.  This is the same coarse mapping as the DeepSeek-V4
-// AOT kernel.  The ordered float32 top byte only carries sign + 7 exponent
-// bits (factor-of-4 bins), which makes raw-logit boundary buckets enormous.
+// dsv4-style coarse key: top 8 bits of the ordered fp16 key
+// (sign + 5 exponent + 2 mantissa bits, four bins per octave).  This is the
+// same coarse mapping as the DeepSeek-V4 AOT kernel.  Refinement then covers
+// the remaining four float32 key bytes (kRefineRounds=4, kRefineShift=24).
 __device__ __forceinline__ uint32_t coarse_key_fp16(float x) {
   const __half h = __float2half_rn(x);
   const uint16_t bits = __half_as_ushort(h);
@@ -96,6 +96,10 @@ __device__ __forceinline__ uint32_t coarse_key_fp16(float x) {
   return static_cast<uint32_t>(ord >> 8);
 }
 
+// Alternate coarse key: ordered float32 top byte (sign + 7 exponent bits,
+// factor-of-4 bins).  Correct but produces much larger raw-logit boundary
+// buckets; refinement covers the remaining three float32 key bytes
+// (kRefineRounds=3, kRefineShift=16).
 __device__ __forceinline__ uint32_t coarse_key_float32(float x) {
   return ordered_float(x) >> 24;
 }
@@ -107,6 +111,8 @@ __device__ __forceinline__ uint32_t coarse_key_float32(float x) {
 #define TOPK_COMMON_COARSE_FP16 1
 #endif
 
+// Derived from the coarse-key choice: fp16 coarse -> 4 float32 residual
+// bytes starting at bit 24; float32 coarse -> 3 residual bytes from bit 16.
 constexpr int kRefineRounds = TOPK_COMMON_COARSE_FP16 ? 4 : 3;
 constexpr int kRefineShift = TOPK_COMMON_COARSE_FP16 ? 24 : 16;
 
@@ -115,6 +121,45 @@ __device__ __forceinline__ uint32_t coarse_key(float x) {
   return coarse_key_fp16(x);
 #else
   return coarse_key_float32(x);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Legacy monolithic residual-domain radix key (3-stage / harnessed paths).
+//
+// The hand-written canonical functions are convert_to_monotonic_8bit /
+// convert_to_uint8.  The monolithic int(x) mapping preserves the fractional
+// part inside the 8-bit bin and is what keeps the 3-stage refinement at the
+// expected 3-round depth; the half-bit branch below is a legacy compatibility
+// mapping only.
+//
+// USE_MONOLIC_RADIX defaults to 1 so a TU that forgets to define it cannot
+// silently fall into the half-bit branch.  An explicit opt-out is still
+// possible with -DUSE_MONOLIC_RADIX=0 -DTOPK_ALLOW_HALF_RADIX_KEY=1; the
+// second macro makes the intent explicit.
+// ---------------------------------------------------------------------------
+#ifndef USE_MONOLIC_RADIX
+#define USE_MONOLIC_RADIX 1
+#endif
+
+#if !USE_MONOLIC_RADIX && !defined(TOPK_ALLOW_HALF_RADIX_KEY)
+#error "topk_common: monolithic int(x) radix key required; define TOPK_ALLOW_HALF_RADIX_KEY to opt into the legacy half-bit mapping"
+#endif
+
+__device__ __forceinline__ uint8_t convert_to_monotonic_8bit(float x) {
+  int bin = __float2int_rd(x);
+  return static_cast<uint8_t>(bin);
+}
+
+__device__ __forceinline__ uint8_t convert_to_uint8(float x) {
+#if USE_MONOLIC_RADIX
+  return convert_to_monotonic_8bit(x);
+#else
+  const __half h = __float2half_rn(x);
+  const uint16_t bits = __half_as_ushort(h);
+  const uint16_t key =
+      (bits & 0x8000u) ? (uint16_t)~bits : (uint16_t)(bits | 0x8000u);
+  return static_cast<uint8_t>(key >> 8);
 #endif
 }
 
