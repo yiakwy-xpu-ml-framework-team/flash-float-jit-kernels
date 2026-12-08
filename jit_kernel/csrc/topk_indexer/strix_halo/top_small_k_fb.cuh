@@ -103,13 +103,12 @@ inline uint64_t* small_k_fb_candidate_workspace(int length) {
 
 // ---------------------------------------------------------------------------
 // One CTA per row.  TopK is the *padded* bucket (512 or 1024).  `values_out`
-// may be nullptr; when non-null the selected raw values are written too (in
-// final output order), which removes the gather from the Python adapter.
+// may be nullptr; when non-null the selected raw values are written (in final
+// output order), which removes the post-kernel gather from the Python adapter.
 // ---------------------------------------------------------------------------
 template <int TopK, bool Sorted>
 __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
     FastTopKParams params,
-    int64_t* __restrict__ out64,
     float* __restrict__ values_out,
     uint64_t* __restrict__ g_cand) {
   const auto& [input, row_starts, indices, lengths, input_stride] = params;
@@ -143,9 +142,6 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
         if (values_out != nullptr) {
           values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
         }
-        if (out64 != nullptr) {
-          out64[tx] = static_cast<int64_t>(idx);
-        }
       }
       return;
     } else {
@@ -163,9 +159,6 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
         const bool valid = idx < static_cast<uint32_t>(length);
         const int32_t result = valid ? static_cast<int32_t>(idx) : -1;
         out[tx] = result;
-        if (out64 != nullptr) {
-          out64[tx] = static_cast<int64_t>(result);
-        }
         if (values_out != nullptr) {
           values_out[tx] = valid
               ? topk_common::unordered_float(
@@ -417,9 +410,6 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
       if (values_out != nullptr) {
         values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
       }
-      if (out64 != nullptr) {
-        out64[tx] = static_cast<int64_t>(idx);
-      }
     }
 #if TOPK_TRACE
     __syncthreads();
@@ -449,9 +439,6 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
   if (tx < TopK) {
     const uint32_t idx = static_cast<uint32_t>(s_sort[tx]);
     out[tx] = static_cast<int32_t>(idx);
-    if (out64 != nullptr) {
-      out64[tx] = static_cast<int64_t>(idx);
-    }
     if (values_out != nullptr) {
       values_out[tx] = topk_common::unordered_float(
           ~static_cast<uint32_t>(s_sort[tx] >> 32));
@@ -474,7 +461,6 @@ template <int TopK, bool Sorted = false>
 inline bool launch_topk_small_k_fb(
     const FastTopKParams& params,
     int B,
-    int64_t* out64,
     float* values_out,
     cudaStream_t stream) {
   if (B != 1 || params.input_stride <= 0 ||
@@ -495,7 +481,7 @@ inline bool launch_topk_small_k_fb(
     return false;
   }
   topk_small_k_fb_kernel<TopK, Sorted><<<1, kSmallKFbThreads, smem, stream>>>(
-      params, out64, values_out, g_cand);
+      params, values_out, g_cand);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -504,7 +490,6 @@ inline bool launch_topk_small_k_fb(
 // the portable short-row launch fails or the row is too long.
 inline bool fast_topk_small_k_fb(
     const FastTopKParams& params,
-    int64_t* out64,
     float* values_out,
     int B,
     int topk,
@@ -515,16 +500,16 @@ inline bool fast_topk_small_k_fb(
   if (topk == 512) {
     return sorted
         ? launch_topk_small_k_fb<512, true>(
-              params, B, out64, values_out, stream)
+              params, B, values_out, stream)
         : launch_topk_small_k_fb<512, false>(
-              params, B, out64, values_out, stream);
+              params, B, values_out, stream);
   }
   if (topk == 1024) {
     return sorted
         ? launch_topk_small_k_fb<1024, true>(
-              params, B, out64, values_out, stream)
+              params, B, values_out, stream)
         : launch_topk_small_k_fb<1024, false>(
-              params, B, out64, values_out, stream);
+              params, B, values_out, stream);
   }
   return false;
 }

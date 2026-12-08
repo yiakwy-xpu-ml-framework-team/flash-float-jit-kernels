@@ -15,7 +15,7 @@ default             correctness matrix first, then the perf table
 Correctness matrix (B=1 unless noted):
   L=1024/65536/184832/200000, k=100/512/1024, gaussian/logits/residual
   * torch.topk reference
-  * raw small_k_fb (value-sorted, exact values, int32 + int64 output)
+  * raw small_k_fb (value-sorted, exact values; int32 output)
   * unsorted small_k_fb selection
   * legacy 3-stage fast_topk_v3 on the shifted domain
   * SGLang fast_topk_amdgpu adapter, if importable
