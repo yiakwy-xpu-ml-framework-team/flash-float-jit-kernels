@@ -1347,7 +1347,6 @@ static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int s
 // caller then keeps the existing distributed/3-stage path.
 inline bool try_launch_b1_small_k(
     const FastTopKParams& params,
-    int64_t* out64,
     float* values,
     int B,
     int topk,
@@ -1362,21 +1361,21 @@ inline bool try_launch_b1_small_k(
   if (L <= SMALL_K_MAX_L) {
     if (topk == 512) {
       if (!sorted) {
-        if (launch_topk_kernel_small_k<512, false>(params, B, out64, values, stream)) {
+        if (launch_topk_kernel_small_k<512, false>(params, B, values, stream)) {
           return true;
         }
       } else if constexpr (kThreadsPerBlock >= 512) {
-        if (launch_topk_kernel_small_k<512, true>(params, B, out64, values, stream)) {
+        if (launch_topk_kernel_small_k<512, true>(params, B, values, stream)) {
           return true;
         }
       }
     } else {  // topk == 1024
       if (!sorted) {
-        if (launch_topk_kernel_small_k<1024, false>(params, B, out64, values, stream)) {
+        if (launch_topk_kernel_small_k<1024, false>(params, B, values, stream)) {
           return true;
         }
       } else if constexpr (kThreadsPerBlock >= 1024) {
-        if (launch_topk_kernel_small_k<1024, true>(params, B, out64, values, stream)) {
+        if (launch_topk_kernel_small_k<1024, true>(params, B, values, stream)) {
           return true;
         }
       }
@@ -1391,7 +1390,7 @@ inline bool try_launch_b1_small_k(
   // path above did not fit/apply, return false and let the CUDA distributed
   // path handle the row.
   return amdgpu::fast_topk_small_k_fb(
-      params, out64, values, B, topk, L, sorted, stream);
+      params, values, B, topk, L, sorted, stream);
 #else
   return false;
 #endif
@@ -1402,7 +1401,6 @@ inline bool try_launch_b1_small_k(
 bool tvm_jit_fast_topk_launch(
     tvm::ffi::TensorView score,
     tvm::ffi::TensorView indices,
-    tvm::ffi::TensorView indices64,
     tvm::ffi::TensorView values,
     tvm::ffi::TensorView lengths,
     tvm::ffi::TensorView row_starts,
@@ -1426,9 +1424,6 @@ bool tvm_jit_fast_topk_launch(
   };
   float* values_ptr =
       values.numel() > 0 ? static_cast<float*>(values.data_ptr()) : nullptr;
-  int64_t* out64 =
-      indices64.numel() > 0 ? static_cast<int64_t*>(indices64.data_ptr()) : nullptr;
-
   const auto device = score.device();
   // NOTE(yiakwy) : Hip Graph requires the caller passes torch's current stream
   cudaStream_t stream = stream_ptr != 0
@@ -1440,7 +1435,7 @@ bool tvm_jit_fast_topk_launch(
   // LDS opt-in succeeds), then the fb kernel.  Both expose the same
   // launch_topk_kernel_small_k signature/semantics.
   if (small_k_fb != 0 &&
-      try_launch_b1_small_k(params, out64, values_ptr, B, topk, L,
+      try_launch_b1_small_k(params, values_ptr, B, topk, L,
                             sort_output != 0, stream)) {
     const auto rc = cudaGetLastError();
     if (rc != cudaSuccess) {
@@ -1504,7 +1499,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk, tvm_jit_fast_topk_launch);
 bool fast_topk_interface(
     const at::Tensor& score,
     at::Tensor& indices,
-    std::optional<at::Tensor> indices64_opt,
     std::optional<at::Tensor> values_opt,
     const at::Tensor& lengths,
     std::optional<at::Tensor> row_starts_opt,
@@ -1515,9 +1509,6 @@ bool fast_topk_interface(
   CHECK_CUDA(lengths);
   if (row_starts_opt.has_value()) {
     CHECK_CUDA(row_starts_opt.value());
-  }
-  if (indices64_opt.has_value()) {
-    CHECK_CUDA(indices64_opt.value());
   }
   if (values_opt.has_value()) {
     CHECK_CUDA(values_opt.value());
@@ -1531,15 +1522,10 @@ bool fast_topk_interface(
       (values_opt.has_value() && values_opt->numel() > 0)
           ? values_opt->data_ptr<float>()
           : nullptr;
-  int64_t* out64 =
-      (indices64_opt.has_value() && indices64_opt->numel() > 0)
-          ? indices64_opt->data_ptr<int64_t>()
-          : nullptr;
-
   // One dispatcher for both small-k kernels (same launch signature/semantics):
   // short-row first if compiled and its LDS opt-in succeeds, then the fb kernel.
   if (small_k_fb &&
-      try_launch_b1_small_k(params, out64, values_ptr, B, topk, L,
+      try_launch_b1_small_k(params, values_ptr, B, topk, L,
                             sort_output, stream)) {
     const auto rc = cudaGetLastError();
     TORCH_CHECK(rc == cudaSuccess, "fast_topk small_k_fb failed: ",

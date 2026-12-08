@@ -28,8 +28,9 @@ Perf table:
 Harness tunables (read once per process, hence one subprocess per config):
   FLASH_FLOAT_TOPK_AMDGPU_SPLITS=N       multi-block split count (0 = auto)
   FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST=1  single-CTA histogram
-  FLASH_FLOAT_TOPK_SMALL_K_FB=1          B=1 small-k fallback path
-                                          (FB_SMALL_K / SINGLE_CTA aliases)
+  FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB=1    benchmark-only sweep selector for the
+                                          native small-k path (the library
+                                          selects it automatically by shape)
   FLASH_FLOAT_TOPK_BENCH_SORTED=1        value-sorted output
   FLASH_FLOAT_TOPK_BENCH_DIST=...        residual | gaussian | logits
 
@@ -71,7 +72,6 @@ from jit_kernel.sched.strix_halo import BatchedTopk  # noqa: E402
 from jit_kernel.topk_indexer import (  # noqa: E402
     can_use_small_k_fb,
     fast_topk_v3,
-    small_k_fb_enabled,
 )
 
 SEED = 42
@@ -149,17 +149,11 @@ def load_sglang_adapter():
 
 
 def adapter_topk(adapter, score, k):
-    old = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
-    os.environ["FLASH_FLOAT_TOPK_SMALL_K_FB"] = "1"
-    try:
-        return adapter.topk(
-            score, k, sorted=True, indices_type=torch.int64, return_value=True
-        )
-    finally:
-        if old is None:
-            os.environ.pop("FLASH_FLOAT_TOPK_SMALL_K_FB", None)
-        else:
-            os.environ["FLASH_FLOAT_TOPK_SMALL_K_FB"] = old
+    # The adapter selects the native path automatically for B=1/width<=200k/
+    # k<=1024; unsupported shapes use its explicit 3-stage + torch.sort fallback.
+    return adapter.topk(
+        score, k, sorted=True, indices_type=torch.int64, return_value=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -203,26 +197,12 @@ def matrix_fb_raw(B, L, k, dist, min_overlap):
     ref_v, ref_i = score.topk(kp, dim=1)
     out = torch.full((B, kp), -1, dtype=torch.int32, device="cuda")
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
-    fast_topk_v3(
-        score, lengths, kp, out=out, sorted=True, values=vals, small_k_fb=True
-    )
+    fast_topk_v3(score, lengths, kp, out=out, sorted=True, values=vals)
     torch.cuda.synchronize()
-    ok = check_sorted(
+    return check_sorted(
         f"small_k_fb raw {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
         k, min_overlap,
     )
-    if B == 1 and can_use_small_k_fb(score, kp):
-        out64 = torch.full((B, kp), -1, dtype=torch.int64, device="cuda")
-        fast_topk_v3(
-            score, lengths, kp, out=out, out64=out64, sorted=True,
-            values=vals, small_k_fb=True,
-        )
-        torch.cuda.synchronize()
-        ok &= check_sorted(
-            f"small_k_fb out64 {dist} L={L} k={k}", out64, vals, ref_v, ref_i,
-            k, min_overlap,
-        )
-    return ok
 
 
 def matrix_fb_unsorted(B, L, k, dist, min_overlap):
@@ -232,9 +212,7 @@ def matrix_fb_unsorted(B, L, k, dist, min_overlap):
     ref_i = score.topk(kp, dim=1).indices
     out = torch.full((B, kp), -1, dtype=torch.int32, device="cuda")
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
-    fast_topk_v3(
-        score, lengths, kp, out=out, sorted=False, values=vals, small_k_fb=True
-    )
+    fast_topk_v3(score, lengths, kp, out=out, sorted=False, values=vals)
     torch.cuda.synchronize()
     vals_ok = torch.equal(vals, torch.gather(score, 1, out.long()))
     ok = check_selection(
@@ -244,36 +222,64 @@ def matrix_fb_unsorted(B, L, k, dist, min_overlap):
     return ok and vals_ok
 
 
-def matrix_legacy(B, L, k, dist, min_overlap, sorted_flag=False):
+def matrix_legacy(B, L, k, dist, min_overlap):
+    """Legacy 3-stage unsorted selection; values must be gather-only."""
     kp = k_pad(k)
     score = make_scores(B, L, dist)
     norm = legacy_domain(score)
     lengths = make_lengths(B, L)
-    ref_v, ref_i = score.topk(kp, dim=1)
+    ref_i = score.topk(kp, dim=1).indices
     out = torch.full((B, kp), -1, dtype=torch.int32, device="cuda")
     vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
     fast_topk_v3(
-        norm, lengths, kp, out=out, sorted=sorted_flag,
-        values=vals if sorted_flag else None, small_k_fb=False,
+        norm, lengths, kp, out=out, sorted=False, values=vals, small_k_fb=False
     )
     torch.cuda.synchronize()
-    if sorted_flag:
-        ov = overlap(out[:, :k], ref_i[:, :k])
-        neg = int((out < 0).sum())
-        sorted_ok = bool(torch.all(vals[:, 1:] <= vals[:, :-1]))
-        # The legacy path returns values in the shifted domain, not raw scores.
-        vals_ok = torch.equal(vals, torch.gather(norm, 1, out.long()))
-        ok = neg == 0 and ov >= min_overlap and sorted_ok and vals_ok
-        print(
-            f"{'PASS' if ok else 'FAIL'} "
-            f"{f'legacy3 sorted {dist} B={B} L={L} k={k}':<38} "
-            f"ov={ov:.5f} neg={neg} sorted={sorted_ok} vals={vals_ok}",
-            flush=True,
-        )
-        return ok
-    return check_selection(
-        f"legacy3 {dist} B={B} L={L} k={k}", out, ref_i, min_overlap
+    vals_ok = torch.equal(vals, torch.gather(norm, 1, out.long()))
+    ok = check_selection(
+        f"legacy3 {dist} B={B} L={L} k={k}", out, ref_i, min_overlap,
+        f"vals={vals_ok}",
     )
+    return ok and vals_ok
+
+
+def matrix_sorted_unsupported():
+    """sorted=True must raise when the native small-k path cannot run."""
+    ok = True
+    cases = [
+        (8, 65536, 512, None),
+        (1, 200001, 512, None),
+        (1, 184832, 2048, None),
+        (1, 184832, 512, False),  # diagnostic force-off on an eligible shape
+    ]
+    for B, L, k, force in cases:
+        score = make_scores(B, L, "gaussian")
+        lengths = make_lengths(B, L)
+        out = torch.empty((B, k), dtype=torch.int32, device="cuda")
+        kwargs = {"sorted": True}
+        if force is not None:
+            kwargs["small_k_fb"] = force
+        try:
+            fast_topk_v3(score, lengths, k, out=out, **kwargs)
+            torch.cuda.synchronize()
+        except RuntimeError as exc:
+            msg = str(exc)
+            case_ok = "native small-k" in msg
+            print(
+                f"{'PASS' if case_ok else 'FAIL'} "
+                f"sorted unsupported B={B} L={L} k={k} force={force} "
+                f"raised={type(exc).__name__}",
+                flush=True,
+            )
+        else:
+            case_ok = False
+            print(
+                f"FAIL sorted unsupported B={B} L={L} k={k} force={force} "
+                "did not raise",
+                flush=True,
+            )
+        ok &= case_ok
+    return ok
 
 
 def matrix_adapter(adapter, B, L, k, dist, min_overlap):
@@ -298,7 +304,7 @@ def matrix_row_starts(min_overlap):
     vals = torch.empty((1, k), dtype=torch.float32, device="cuda")
     fast_topk_v3(
         score, lengths, k, row_starts=rs, out=out, sorted=True,
-        values=vals, small_k_fb=True,
+        values=vals,
     )
     torch.cuda.synchronize()
     ref_v, ref_i = score[0, 12345 : 12345 + L].topk(k)
@@ -323,7 +329,6 @@ def matrix_short(min_overlap):
         vals = torch.empty((1, kp), dtype=torch.float32, device="cuda")
         fast_topk_v3(
             score, lengths, kp, out=out, sorted=sorted_flag, values=vals,
-            small_k_fb=True,
         )
         torch.cuda.synchronize()
         neg = int((out < 0).sum())
@@ -356,10 +361,7 @@ def matrix_graph(min_overlap):
     vals = torch.empty((1, k), dtype=torch.float32, device="cuda")
 
     def run():
-        fast_topk_v3(
-            score, lengths, k, out=out, sorted=True, values=vals,
-            small_k_fb=True,
-        )
+        fast_topk_v3(score, lengths, k, out=out, sorted=True, values=vals)
 
     run()
     torch.cuda.synchronize()
@@ -416,13 +418,12 @@ def run_correctness(min_overlap, adapter) -> bool:
                 ok &= matrix_legacy(1, L, k, dist, min_overlap)
                 ok &= matrix_adapter(adapter, 1, L, k, dist, min_overlap)
 
-    # B>1 and k=2048 exercise the fallbacks.
+    # B>1 and k=2048 exercise the unsorted legacy fallbacks.
     ok &= matrix_legacy(8, 65536, 512, "gaussian", min_overlap)
-    ok &= matrix_legacy(8, 65536, 512, "gaussian", min_overlap, sorted_flag=True)
     ok &= matrix_adapter(adapter, 8, 65536, 512, "gaussian", min_overlap)
     ok &= matrix_legacy(1, 184832, 2048, "logits", min_overlap)
-    ok &= matrix_legacy(1, 184832, 2048, "logits", min_overlap, sorted_flag=True)
     ok &= matrix_adapter(adapter, 1, 184832, 2048, "logits", min_overlap)
+    ok &= matrix_sorted_unsupported()
 
     ok &= matrix_row_starts(min_overlap)
     ok &= matrix_short(min_overlap)
@@ -471,8 +472,7 @@ def bench_one(B, L, k, dist, batch, iters, adapter):
     if B == 1 and can_use_small_k_fb(raw, kp):
         t_fb = ms_per_call(
             lambda: fast_topk_v3(
-                raw, lengths, kp, out=out, sorted=True, values=vals,
-                small_k_fb=True,
+                raw, lengths, kp, out=out, sorted=True, values=vals
             ),
             iters,
         )
@@ -514,18 +514,15 @@ def run_perf(bs_list, lens, ks, dists, batch, iters, adapter) -> None:
 # ---------------------------------------------------------------------------
 def harness_worker() -> int:
     sorted_out = os.environ.get("FLASH_FLOAT_TOPK_BENCH_SORTED", "0") == "1"
-    fb_env = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
-    if fb_env is None:
-        fb_env = os.environ.get("FLASH_FLOAT_TOPK_SMALL_K_FB")
-    if fb_env is None:
-        fb_env = os.environ.get("FLASH_FLOAT_TOPK_FB_SMALL_K")
-    if fb_env is None:
-        fb_env = os.environ.get("FLASH_FLOAT_TOPK_SINGLE_CTA", "0")
-    fb_env = fb_env == "1"
+    fb_env = os.environ.get("FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB", "0") == "1"
     dist = os.environ.get("FLASH_FLOAT_TOPK_BENCH_DIST", "residual")
 
     for B, L, k in HARNESS_CASES:
         raw = make_scores(B, L, dist)
+        if sorted_out and not can_use_small_k_fb(raw, k):
+            # Sorted output is only supported by the native B=1/L<=200k/k512/1024
+            # path; the legacy 3-stage path has no sorted output.
+            continue
         norm = legacy_domain(raw)
         lengths = make_lengths(B, L)
         out = torch.empty((B, k), dtype=torch.int32, device="cuda")
@@ -533,15 +530,18 @@ def harness_worker() -> int:
         use_small_k_fb = fb_env and can_use_small_k_fb(raw, k)
 
         def call():
+            if sorted_out and not use_small_k_fb:
+                raise RuntimeError(
+                    "harness config error: sorted legacy output is unsupported"
+                )
             if use_small_k_fb:
                 fast_topk_v3(
-                    raw, lengths, k, out=out, sorted=sorted_out,
-                    values=vals if sorted_out else None, small_k_fb=True,
+                    raw, lengths, k, out=out, sorted=sorted_out, values=vals
                 )
             else:
                 fast_topk_v3(
-                    norm, lengths, k, out=out, sorted=sorted_out,
-                    values=vals if sorted_out else None, small_k_fb=False,
+                    norm, lengths, k, out=out, sorted=False, values=vals,
+                    small_k_fb=False,
                 )
 
         call()
@@ -551,11 +551,7 @@ def harness_worker() -> int:
         neg = int((out < 0).sum())
         sorted_ok = bool(torch.all(vals[:, 1:] <= vals[:, :-1])) if sorted_out else True
         vals_src = raw if use_small_k_fb else norm
-        vals_ok = (
-            torch.equal(vals, torch.gather(vals_src, 1, out.long()))
-            if sorted_out
-            else True
-        )
+        vals_ok = torch.equal(vals, torch.gather(vals_src, 1, out.long()))
         ok = neg == 0 and ov >= (0.999 if use_small_k_fb else 0.99) and sorted_ok and vals_ok
         for _ in range(5):
             call()
@@ -572,7 +568,7 @@ def harness_worker() -> int:
             json.dumps(
                 dict(
                     B=B, L=L, k=k, sorted=sorted_out, small_k_fb=use_small_k_fb,
-                    small_k_fb_env=fb_env, dist=dist, ok=ok, overlap=ov,
+                    dist=dist, ok=ok, overlap=ov,
                     neg=neg, sorted_ok=sorted_ok, vals_ok=vals_ok, ms=ms,
                     splits=os.environ.get("FLASH_FLOAT_TOPK_AMDGPU_SPLITS", "auto"),
                     hist="single"
@@ -592,9 +588,7 @@ def run_worker(env_overrides: dict) -> list[dict]:
         "FLASH_FLOAT_TOPK_AMDGPU_SPLITS",
         "FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST",
         "FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK",
-        "FLASH_FLOAT_TOPK_SMALL_K_FB",
-        "FLASH_FLOAT_TOPK_FB_SMALL_K",
-        "FLASH_FLOAT_TOPK_SINGLE_CTA",
+        "FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB",
         "FLASH_FLOAT_TOPK_BENCH_SORTED",
         "FLASH_FLOAT_TOPK_BENCH_DIST",
         "FLASH_FLOAT_TOPK_PROFILE",
@@ -621,6 +615,9 @@ def run_harness(args) -> int:
     for splits, hist, sorted_ in itertools.product(
         args.splits.split(","), args.hist.split(","), args.sorted.split(",")
     ):
+        if sorted_ != "0":
+            # The legacy 3-stage path has no sorted output in the library.
+            continue
         configs.append(
             {
                 "FLASH_FLOAT_TOPK_AMDGPU_SPLITS": splits,
@@ -639,7 +636,7 @@ def run_harness(args) -> int:
             break
         configs.append(
             {
-                "FLASH_FLOAT_TOPK_SMALL_K_FB": "1",
+                "FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB": "1",
                 "FLASH_FLOAT_TOPK_BENCH_SORTED": sorted_,
                 "FLASH_FLOAT_TOPK_BENCH_DIST": harness_dist,
                 "_label": f"small_k_fb=1   sort={sorted_}",
@@ -648,13 +645,15 @@ def run_harness(args) -> int:
     # Baseline = legacy 3-stage with default splits/hist.
     baseline = {}
     for sorted_ in args.sorted.split(","):
-        rows = run_worker(
-            {
-                "FLASH_FLOAT_TOPK_BENCH_SORTED": sorted_,
-                "FLASH_FLOAT_TOPK_BENCH_DIST": harness_dist,
-                "FLASH_FLOAT_TOPK_AMDGPU_SPLITS": "0",
-            }
-        )
+        baseline_env = {
+            "FLASH_FLOAT_TOPK_BENCH_SORTED": sorted_,
+            "FLASH_FLOAT_TOPK_BENCH_DIST": harness_dist,
+        }
+        if sorted_ == "0":
+            baseline_env["FLASH_FLOAT_TOPK_AMDGPU_SPLITS"] = "0"
+        else:
+            baseline_env["FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB"] = "1"
+        rows = run_worker(baseline_env)
         for r in rows:
             baseline[(r["B"], r["L"], r["k"], r["sorted"])] = r
         print(f"[harness] baseline sort={sorted_}: {len(rows)} cases", flush=True)
@@ -688,8 +687,8 @@ def run_harness(args) -> int:
             print(f"{B:>4} {L:>8} {K:>5} {int(s):>4} {'NO VERIFIED CONFIG':<30}")
             continue
         label, r = best
-        if r.get("small_k_fb_env") and not r.get("small_k_fb"):
-            label += " (fb)"
+        if not r.get("small_k_fb"):
+            label += " (fallback)"
         base = baseline.get((B, L, K, s))
         base_ms = base["ms"] if base else float("nan")
         print(
@@ -724,8 +723,7 @@ def main() -> int:
     ap.add_argument("--splits", default="0,8,16,32")
     ap.add_argument("--hist", default="multi,single")
     ap.add_argument("--sorted", default="0,1")
-    ap.add_argument("--small-k-fb", "--fb-small-k", "--single-cta",
-                    dest="small_k_fb", default="0,1")
+    ap.add_argument("--small-k-fb", dest="small_k_fb", default="0,1")
     args = ap.parse_args()
 
     if args.worker:
@@ -741,7 +739,7 @@ def main() -> int:
     print(
         f"[bench] torch {torch.__version__} hip={torch.version.hip} "
         f"device={torch.cuda.get_device_name(0)} "
-        f"small_k_fb_env={small_k_fb_enabled()}"
+        f"small_k_fb=auto"
     )
     adapter = load_sglang_adapter()
     ok = True

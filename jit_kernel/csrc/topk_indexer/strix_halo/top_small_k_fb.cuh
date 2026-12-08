@@ -143,7 +143,9 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
         if (values_out != nullptr) {
           values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
         }
-        if (out64 != nullptr) out64[tx] = static_cast<int64_t>(idx);
+        if (out64 != nullptr) {
+          out64[tx] = static_cast<int64_t>(idx);
+        }
       }
       return;
     } else {
@@ -161,7 +163,9 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
         const bool valid = idx < static_cast<uint32_t>(length);
         const int32_t result = valid ? static_cast<int32_t>(idx) : -1;
         out[tx] = result;
-        if (out64 != nullptr) out64[tx] = static_cast<int64_t>(result);
+        if (out64 != nullptr) {
+          out64[tx] = static_cast<int64_t>(result);
+        }
         if (values_out != nullptr) {
           values_out[tx] = valid
               ? topk_common::unordered_float(
@@ -413,7 +417,9 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
       if (values_out != nullptr) {
         values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
       }
-      if (out64 != nullptr) out64[tx] = static_cast<int64_t>(idx);
+      if (out64 != nullptr) {
+        out64[tx] = static_cast<int64_t>(idx);
+      }
     }
 #if TOPK_TRACE
     __syncthreads();
@@ -443,7 +449,9 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
   if (tx < TopK) {
     const uint32_t idx = static_cast<uint32_t>(s_sort[tx]);
     out[tx] = static_cast<int32_t>(idx);
-    if (out64 != nullptr) out64[tx] = static_cast<int64_t>(idx);
+    if (out64 != nullptr) {
+      out64[tx] = static_cast<int64_t>(idx);
+    }
     if (values_out != nullptr) {
       values_out[tx] = topk_common::unordered_float(
           ~static_cast<uint32_t>(s_sort[tx] >> 32));

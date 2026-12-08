@@ -39,8 +39,7 @@ constexpr int SMALL_K_MAX_L = 16384;
 template <int TopK, bool Sorted = false>
 __global__ __launch_bounds__(kThreadsPerBlock)
 void topk_kernel_small_k(
-    const FastTopKParams params, int64_t* __restrict__ out64,
-    float* __restrict__ values_out) {
+    const FastTopKParams params, float* __restrict__ values_out) {
   const auto& [input, row_starts, indices, lengths, input_stride] = params;
 
   const auto bid = static_cast<uint64_t>(blockIdx.x);
@@ -88,7 +87,6 @@ void topk_kernel_small_k(
                           ~static_cast<uint32_t>(s_sort[tx] >> 32))
                     : -INFINITY;
         }
-        if (out64 != nullptr) out64[tx] = static_cast<int64_t>(result);
       }
     } else {
       for (int i = tx; i < TopK; i += BLOCK_SIZE) {
@@ -96,7 +94,6 @@ void topk_kernel_small_k(
         if (values_out != nullptr) {
           values_out[i] = idx >= 0 ? score[idx + row_start] : -INFINITY;
         }
-        if (out64 != nullptr) out64[i] = static_cast<int64_t>(idx);
       }
     }
   };
@@ -349,7 +346,7 @@ void topk_kernel_small_k(
 
 template <int TopK, bool Sorted = false>
 bool launch_topk_kernel_small_k(
-    const FastTopKParams& params, int B, int64_t* out64, float* values_out,
+    const FastTopKParams& params, int B, float* values_out,
     cudaStream_t stream) {
   constexpr size_t smem = (size_t)SMALL_K_MAX_L + 2 * (size_t)SMALL_K_CAP * sizeof(float) +
                           2 * (size_t)SMALL_K_CAP * sizeof(unsigned);
@@ -365,7 +362,7 @@ bool launch_topk_kernel_small_k(
     return false;
   }
   topk_kernel_small_k<TopK, Sorted><<<B, kThreadsPerBlock, smem, stream>>>(
-      params, out64, values_out);
+      params, values_out);
   return cudaGetLastError() == cudaSuccess;
 }
 

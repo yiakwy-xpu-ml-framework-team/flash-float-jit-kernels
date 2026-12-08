@@ -37,31 +37,12 @@ USE_TVM_FFI = os.environ.get("FLASH_FLOAT_TOPK_USE_TVM_FFI", "1") == "1"
 _SOURCE = str(KERNEL_PATH / "csrc" / "topk_indexer/topk_indexer_radix.cu")
 
 
-def small_k_fb_enabled() -> bool:
-    """Test flag for the B=1 small-k fallback path (default off).
-
-    Canonical name is FLASH_FLOAT_TOPK_SMALL_K_FB.  The legacy
-    FLASH_FLOAT_TOPK_FB_SMALL_K and FLASH_FLOAT_TOPK_SINGLE_CTA names are still
-    honoured as aliases (first one set wins, canonical first).
-    """
-    for name in (
-        "FLASH_FLOAT_TOPK_SMALL_K_FB",
-        "FLASH_FLOAT_TOPK_FB_SMALL_K",
-        "FLASH_FLOAT_TOPK_SINGLE_CTA",
-    ):
-        value = os.environ.get(name)
-        if value is not None:
-            return value == "1"
-    return False
-
-
-# Compatibility aliases for the previous library API names.
-fb_small_k_enabled = small_k_fb_enabled
-single_cta_enabled = small_k_fb_enabled
-
-
 def can_use_small_k_fb(score: torch.Tensor, topk: int) -> bool:
-    """Shape gate shared by the library, the SGLang adapter and benchmarks."""
+    """Automatic shape gate for the native B=1 small-k path.
+
+    The path is selected automatically for B=1, 0 < L <= 200000 and topk in
+    {512, 1024}; no user flag is required.
+    """
     return (
         score.dim() == 2
         and score.size(0) == 1
@@ -69,10 +50,6 @@ def can_use_small_k_fb(score: torch.Tensor, topk: int) -> bool:
         and int(topk) in (512, 1024)
     )
 
-
-# Compatibility aliases for the previous library API names.
-can_use_fb_small_k = can_use_small_k_fb
-can_use_single_cta = can_use_small_k_fb
 
 # NOTE (yiakwy) : pip-installed CUDA toolkits (nvidia/cu13) may ship an
 # nvcc whose version is newer than the toolkit headers (CUDA_VERSION).
@@ -298,9 +275,6 @@ def fast_topk_v3(
     out: Optional[torch.Tensor] = None,
     sorted: bool = False,
     values: Optional[torch.Tensor] = None,
-    fb_small_k: Optional[bool] = None,
-    single_cta: Optional[bool] = None,
-    out64: Optional[torch.Tensor] = None,
     small_k_fb: Optional[bool] = None,
 ) -> torch.Tensor:
     """
@@ -308,9 +282,10 @@ def fast_topk_v3(
 
     The legacy 3-stage path expects the DeepSeek V3.2 shifted domain
     ``[0, 255]`` (the SGLang adapter applies ``x - max + 255``), because it maps
-    ``int(x)`` onto an 8-bit radix key.  The fallback small-k single-CTA path
-    (B=1, L<=200000, topk in {512,1024}, flag on) instead uses the raw monotonic
-    float key, so it accepts arbitrary float32 scores with no normalization.
+    ``int(x)`` onto an 8-bit radix key.  The native small-k path (B=1,
+    0 < L <= 200000, topk in {512,1024}) is selected automatically and uses the
+    raw monotonic float key, so it accepts arbitrary float32 scores with no
+    normalization.
 
     Args:
         score: (B, L) score tensor (float32). ``stride(1)`` must be 1.
@@ -322,22 +297,17 @@ def fast_topk_v3(
         out: optional (B, topk) int32 destination. Pass a persistent buffer to
             make the call capturable by a CUDA/HIP graph: the default path
             allocates a fresh tensor on every call.
-        sorted: return indices ordered by value descending. For the fallback
-            small-k path (B=1, L<=200000, topk in {512,1024}) the in-kernel
-            bitonic sort is used; otherwise the indices are gathered and
-            torch.sort'ed here.
-        values: optional (B, topk) float32 destination. When provided, the raw
-            values are written in the same order as the returned indices. The
-            fallback kernel fuses this (no gather).
-        small_k_fb: None = follow FLASH_FLOAT_TOPK_SMALL_K_FB (which falls
-            back to the FLASH_FLOAT_TOPK_FB_SMALL_K and legacy
-            FLASH_FLOAT_TOPK_SINGLE_CTA aliases, default off), True/False =
-            force/disable the small-k fallback path for this call.
-        fb_small_k: compatibility alias for ``small_k_fb``.
-        single_cta: compatibility alias for ``small_k_fb``.
-        out64: optional (B, topk) int64 destination. When provided, the
-            fallback kernel writes the indices as int64 directly, avoiding a
-            separate int32->int64 copy kernel. Ignored by the legacy path.
+        sorted: return indices ordered by value descending. This is supported
+            only by the native small-k path (B=1, 0 < L <= 200000, topk in
+            {512, 1024}); otherwise a RuntimeError is raised. The native path
+            uses the in-kernel bitonic sort; the library never hides a slow
+            Python torch.sort fallback.
+        values: optional (B, topk) float32 destination. On the native path the
+            raw values are written in sorted/selection order. On the unsorted
+            legacy path values are gathered only when requested.
+        small_k_fb: diagnostic override. None (default) selects the native path
+            automatically by shape; True/False forces it on/off (False on a
+            sorted call is therefore an unsupported path and raises).
 
     Returns:
         (B, topk) int32 topk indices.
@@ -349,9 +319,6 @@ def fast_topk_v3(
     if values is not None:
         assert values.shape == (score.size(0), topk) and values.dtype == torch.float32
         assert values.is_contiguous()
-    if out64 is not None:
-        assert out64.shape == (score.size(0), topk) and out64.dtype == torch.int64
-        assert out64.is_contiguous()
 
     if out is None:
         topk_indices = torch.full(
@@ -363,15 +330,8 @@ def fast_topk_v3(
         topk_indices = out
 
     module = _jit_fast_topk_v3_module()
-    if small_k_fb is not None:
-        use_small_k_fb = bool(small_k_fb)
-    elif fb_small_k is not None:
-        use_small_k_fb = bool(fb_small_k)
-    elif single_cta is not None:
-        use_small_k_fb = bool(single_cta)
-    else:
-        use_small_k_fb = small_k_fb_enabled()
-    use_small_k_fb = use_small_k_fb and can_use_small_k_fb(score, topk)
+    eligible = can_use_small_k_fb(score, topk)
+    use_small_k_fb = eligible if small_k_fb is None else (eligible and bool(small_k_fb))
 
     if USE_TVM_FFI:
         rs = (
@@ -384,22 +344,16 @@ def fast_topk_v3(
             if values is not None
             else _empty_tensor(torch.float32, score.device)
         )
-        out64_arg = (
-            out64
-            if out64 is not None
-            else _empty_tensor(torch.int64, score.device)
-        )
 
-    # One canonical module entry: it runs the small-k dispatcher (short then fb)
-    # when requested and eligible, otherwise the legacy 3-stage/distributed
-    # kernel.  It returns True when the small-k kernel wrote sorted/values/out64,
-    # False when the legacy path ran (then Python applies gather/sort below).
+    # One canonical module entry: it runs the native small-k dispatcher (short
+    # then fb) when selected and eligible, otherwise the legacy
+    # 3-stage/distributed kernel.  It returns True when the native kernel wrote
+    # sorted indices/values, False when the legacy path ran.
     if USE_TVM_FFI:
         launched = bool(
             module.fast_topk(
                 score,
                 topk_indices,
-                out64_arg,
                 values_arg,
                 lengths,
                 rs,
@@ -414,7 +368,6 @@ def fast_topk_v3(
             module.fast_topk(
                 score,
                 topk_indices,
-                out64,
                 values,
                 lengths,
                 row_starts,
@@ -425,22 +378,16 @@ def fast_topk_v3(
     if launched:
         return topk_indices
 
-    # Portable fallback: the 3-stage kernel does not write value-sorted output.
-    idx64 = topk_indices.to(torch.int64)
-    gathered = torch.gather(score, 1, idx64)
-    sorted_vals, perm = torch.sort(gathered, dim=1, descending=True)
-    sorted_idx = torch.gather(idx64, 1, perm)
-    topk_indices.copy_(sorted_idx)
+    if sorted:
+        raise RuntimeError(
+            "fast_topk_v3(sorted=True) requires the native small-k path: "
+            f"B={score.size(0)}, L={score.size(1)}, topk={topk} is unsupported "
+            "(requires B=1, L<=200000, topk in {512,1024}) or small_k_fb was "
+            "disabled. Use sorted=False, or the SGLang adapter's explicit "
+            "compatibility fallback."
+        )
+
+    # Unsorted legacy path: gather only when values were requested.
     if values is not None:
-        values.copy_(sorted_vals)
+        torch.gather(score, 1, topk_indices.long(), out=values)
     return topk_indices
-
-
-def fast_topk_small_k_fb(score, lengths, topk, **kwargs):
-    """Convenience wrapper: ``fast_topk_v3(..., small_k_fb=True)``."""
-    kwargs.setdefault("small_k_fb", True)
-    return fast_topk_v3(score, lengths, topk, **kwargs)
-
-
-# Compatibility aliases for the previous helper name.
-fast_topk_fb_small_k = fast_topk_small_k_fb
