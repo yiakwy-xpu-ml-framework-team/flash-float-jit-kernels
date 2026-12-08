@@ -232,4 +232,57 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* __restrict__ s_vals) 
   __syncthreads();
 }
 
+
+// ---------------------------------------------------------------------------
+// Global-slab / arrival-word helpers for the GVR-style ladder path.
+//
+// The slab is a plain global candidate array.  Each CTA owns a fixed
+// partition and publishes its count through one packed 64-bit atomic:
+//   high 32 bits: number of CTAs that already arrived
+//   low  32 bits: number of candidates those CTAs wrote
+// The CTA that observes arrival_rank(old) == num_ctas - 1 is the merge CTA.
+// No cluster, NoC, cooperative launch, or global barrier is involved.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint64_t ladder_arrival_word(int count) {
+  return (static_cast<uint64_t>(1) << 32) |
+         static_cast<uint32_t>(count);
+}
+
+__device__ __forceinline__ int ladder_arrival_rank(uint64_t old) {
+  return static_cast<int>(old >> 32);
+}
+
+__device__ __forceinline__ int ladder_arrival_prev_count(uint64_t old) {
+  return static_cast<int>(old & 0xffffffffu);
+}
+
+// Conservative two-rung bracket around the sampled crossing bin.
+__device__ __forceinline__ int ladder_lower_bin(int bin) {
+  return bin > 0 ? bin - 1 : 0;
+}
+
+__device__ __forceinline__ int ladder_upper_bin(int bin) {
+  return bin < kRadix - 1 ? bin + 1 : kRadix - 1;
+}
+
+// Warp-aggregated append into a per-CTA slab partition.  CUDA-only: the ladder
+// production path is sm90; the HIP builds keep their existing paths.
+#if !defined(__HIP_PLATFORM_AMD__)
+template <typename T>
+__device__ __forceinline__ void ladder_slab_append(
+    int* cursor, T* slab, int cap, int lane, bool pred, T value) {
+  const unsigned mask = __ballot_sync(kFullMask, pred);
+  const int leader = __ffs(mask) - 1;
+  int base = 0;
+  if (mask != 0 && lane == leader) {
+    base = atomicAdd(cursor, __popc(mask));
+  }
+  base = __shfl_sync(kFullMask, base, mask == 0 ? 0 : leader);
+  if (pred && mask != 0) {
+    const int pos = base + __popc(mask & ((1u << lane) - 1u));
+    if (pos < cap) slab[pos] = value;
+  }
+}
+#endif
+
 }  // namespace topk_common
