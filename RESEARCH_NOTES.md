@@ -232,6 +232,137 @@ Our codebase deliberately avoids cutlass and cutlass. All abstractions are:
 
 ---
 
+## AMD Strix Halo / gfx1151 top-k
+
+Device: AMD Radeon 8060S (`gfx1151`, RDNA3.5, wave32), ROCm 7.2. The ROCm
+top-k keeps the CUDA/Hopper source shared but splits the fallback into two
+AMD-only paths.  The detailed design record lives in
+`jit_kernel/csrc/topk_indexer/strix_halo/README.md`.
+
+### Dispatch
+
+```text
+k=512/1024/2048 unsorted, B<=4, L>=65536   -> split_kv design B (one launch, resident)
+k=512/1024/2048 unsorted, 5<=B<=8, L>=120000 -> split_kv design C (two launches)
+k=512/1024 sorted, or below split thresholds -> unified small-k, one CTA/row
+k=2048 unsorted below split thresholds       -> unified small-k, one CTA/row
+unsupported / k=2048 sorted                  -> 3-stage
+```
+
+`try_launch_fused_small_k` declines split shapes; `amdgpu::fast_topk_split_kv`
+runs the split or falls through to the 3-stage path.  The split returns `true`
+when it wrote indices and values, so Python does not issue a second gather.
+
+### 12-bit coarse key
+
+The unified small-k body and split share a 12-bit integer key rather than the
+older 8-bit fp16 top byte.  The mapping is monotonic and has no float->half
+conversion in the scan:
+
+```cpp
+const uint32_t ord = topk_common::ordered_float(v);
+const int bin = static_cast<int>(ord >> 20);  // 4096 bins
+```
+
+This is the same coarse-key idea used by SGLang's ROCm AOT top-k [A1],
+whose coarse/ties/radix shape follows vLLM's cooperative top-k [A2].  The
+measured tradeoff: 8-bit fp16 lost 5-30% for k=512/1024; 12-bit + packed
+candidates won, while only a few sorted short rows preferred the 8-bit path.
+
+### Packed candidates and exact spill
+
+The boundary bucket is stored as packed `(ordered_key, index)` so refine never
+gathers `score[idx]`:
+
+```cpp
+s_cand0[p] = (static_cast<uint64_t>(ord) << 32) |
+             static_cast<uint32_t>(idx);
+// n > 3072: g_row[p] = packed; refine reads the global spill directly
+```
+
+The first 3072 candidates stay in LDS (2 x 3072 x 8 B = 48 KiB); the global
+spill is grow-only and exact (`n <= L <= width`).  The old u32-index path
+needed two random gathers per candidate per round; the focused trace dropped
+from ~20.5k to ~9.1k refine ticks at B=1 L=65536.
+
+### Row split: design B vs design C
+
+```cpp
+// design B: one launch, resident, per-row generation barrier
+row_barrier_gen(&w.done1[row], &w.gen1[row], S);
+threshold_from_ghist(...);
+scatter_slice(...);
+row_barrier_gen(&w.done2[row], &w.gen2[row], S);
+refine_candidates<TopK>(...);
+
+// design C: two launches, last-block handshake (no spin)
+__threadfence();
+if (tx == 0) s_last = (atomicAdd(&w.done1[row], 1) == S - 1);
+if (s_last) threshold_from_ghist(...);
+// scatter kernel: __threadfence(); done2; last block refines
+```
+
+Design B is our own adaptation of the same phases in one kernel; only design C's
+last-block pattern is borrowed [A3].  Design B is enabled only when `B*S <= hipOccupancyMaxActiveBlocksPerMultiprocessor * sm_count` (1024
+threads + 48 KiB LDS is one CTA per CU).  Design C uses the CUDA
+`threadFenceReduction` last-block pattern [A3] and needs no residency; B*S may
+exceed the CU count (32 blocks at B=8 L=120000).  The split factor is
+`S = clamp(sms/B, 1, 20)` for B<=4 and `1.6*sms/B` for B=5..8; the runtime CU
+count is 20 even though `rocminfo` reports 40.
+
+### Bitonic sort in the sorted small-k path
+
+Sorted k=512/1024 uses an in-kernel bitonic sorting network [A4], not
+`torch.sort`:
+
+```cpp
+uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena_u32);
+if (tx < TopK) {
+  const int idx = out[tx];
+  s_sort[tx] = (static_cast<uint64_t>(~ordered_float(score[idx])) << 32) |
+               static_cast<uint32_t>(idx);
+}
+topk_common::bitonic_sort_u64<TopK>(s_sort);
+```
+
+Ascending u64 order is descending score because the key is inverted; one CTA
+sorts TopK<=1024 in shared memory and writes indices/values in final order.
+The production case is SGLang YuE2: `sglang/srt/models/yue2/fastpath.py` routes
+the sampler to `sglang/kernels/ops/fast_topk_amdgpu.py`, which calls
+`fast_topk_v3(sorted=True)`; the adapter receives bitonic-sorted indices and
+the raw values without a host sort or gather.  k=2048 sorted is declined
+because the network would need 2048 threads and the CTA is 1024.
+
+### Measured (B=1, L=200000, gaussian)
+
+```text
+k=512:  single-CTA 35.5 us -> split 17.9 us (2.0x),  torch 268 us,  V4.1 73 us
+k=1024: single-CTA 44.1 us -> split 17.9 us (2.5x)
+k=2048: split 17.7 us, torch 299 us, SGLang fast_topk_v2 30.2 us
+```
+
+At B=8 L=120000, design C is 0.62-0.81x of the DGX Spark harnessed number
+(0.02413 ms); the remaining gap is the second streaming pass and the two-launch
+boundary.  Rejected experiments: global 8-bit bin cache (median 0.89x),
+per-block staging (B=1/2 0.63-0.86x), and design B at B=8 (not resident).
+
+### AMD top-k references
+
+[A1] SGLang Team, ROCm `fast_topk_v2`: `csrc/elementwise/topk.hip` and
+`include/hip/dsa_topk_coop.cuh` (Apache-2.0).  Source of the 12-bit monotonic
+key, 12-bit/4-bit coarse histogram, and exact tie refinement.
+
+[A2] vLLM, `csrc/libtorch_stable/cooperative_topk.cuh`, credited by SGLang's
+`dsa_topk_coop.cuh`; source of the coarse-histogram / ties / radix shape.
+
+[A3] NVIDIA CUDA Samples, `Samples/6_Performance/reduction/threadFenceReduction`;
+source of the `__threadfence` + atomic-counter last-block pattern.
+
+[A4] K. E. Batcher, "Sorting networks and their applications," AFIPS 1968;
+source of the bitonic sorting network used by `bitonic_sort_u64`.
+
+---
+
 ## Design Principles
 
 1. **Neat and symbolic**: Code reads like the algorithm, not like a CUDA manual

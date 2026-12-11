@@ -130,3 +130,63 @@ RESULT: {"decision":"keep|revert","time_us":<float>,"files":["..."],
 
 If a verification stage fails, name the stage and quote its detail verbatim;
 attach the probe that isolates it rather than re-describing the whole kernel.
+
+## AMD Strix Halo / gfx1151 top-k probes (2026-12)
+
+These were added while optimizing `jit_kernel/csrc/topk_indexer/strix_halo/`.
+They complement P1-P9; use them when the kernel is correct but the shape policy,
+stage attribution, or launch count is in question.
+
+### P10 — Stage-span body comparison + Perfetto timeline
+Do not guess which stage regressed. Compile the production TU with
+`TOPK_TRACE=1` + `TOPK_TRACE_SPANS=1` (see
+`benchmark/viz/topk/topk_indexer_radix_traced.cu`) and print clock64
+start/end for `hist/suffix/collect/refine/sort/total`. Restrict the print to
+`blockIdx.x == 0 && threadIdx.x == 0`; otherwise 20 split blocks interleave
+their printf lines and the host cannot pair a span with its row. Run the traced
+module in a **child process** and capture its stdout — device printf is flushed
+at process exit, so an in-process `dup2` can miss it.
+
+`benchmark/viz/topk/profile_amd_strix_halo.py` does this and emits
+`{json,html,png}`: torch total, SGLang `fast_topk_v2` (k=2048) or DeepSeek
+V4 topk (k<=1024) total, ours total, then
+each stage on its own track. Use it to prove where the 14-16x comes from.
+
+### P11 — Shape-dispatch A/B in one process
+Gate alternatives behind env flags read per call (`FLASH_FLOAT_TOPK_2048_SPLIT*`)
+so one interpreter can interleave two implementations. Never compare two
+separate runs on this WSL box: clocks/thermal drift changes the answer.
+For `L<=16384` use `iters>=100`; a 5-iteration burst on a ~10 us kernel can
+swing 1.15x-1.8x on identical code. A `k=100` benchmark row is `k_pad=512`,
+not a 100-wide kernel — check `k_pad` before attributing a regression.
+
+### P12 — Residency gate for spin barriers
+`1024 threads + 48 KiB LDS` is one CTA per CU. A per-row generation barrier is
+only safe when `B*S <= hipOccupancyMaxActiveBlocksPerMultiprocessor * sm_count`;
+gate it and fall back to the two-kernel last-block design. Use the runtime CU
+count (`hipGetDeviceProperties` / `cudaDeviceGetAttribute`), not `rocminfo`:
+this box reports 40 to rocminfo and 20 to HIP. A bounded spin is an anti-hang
+guard, not a correctness fix; if it fires, the row is invalid.
+
+### P13 — JIT header hash
+`tvm_ffi` only hashes the translation unit, so edits to
+`strix_halo/*.cuh` can silently reuse a stale module. The Python gate injects
+`-DFLASH_FLOAT_TOPK_SRC_HASH=...` over every `.cu/.cuh/.hip/.h`; keep that
+when adding a new profiling wrapper. If a result looks impossible, point
+`TVM_FFI_CACHE_DIR` at a fresh directory before debugging the kernel.
+
+### P14 — Last-block handshake probe
+For the two-kernel split, the last block sees another block's writes only if
+each block does `writes -> __threadfence() -> __syncthreads() -> atomicAdd(done)`.
+Probe with `S=2,3,4` and a shape that forces a large boundary bucket; verify
+`n <= L <= width` and that `old == S-1` is the **last** arrival. A missing fence
+usually shows as an occasional wrong tail slot, not a crash.
+
+### Negative results worth remembering
+- Global 8-bit bin cache on the scatter: median 0.89x (hist +24%, scatter
+  +9.5%). The row is L2/Infinity-Cache resident and the scatter is
+  atomic/latency-bound; a 1 B global cache load is not cheaper than a 4 B
+  cached float load.
+- Per-block staging + last-block gather: neutral at B=8, 0.63-0.86x at B=1/2;
+  the serial gather cancels the removed atomics.
+- Design B at B=8: only 16 resident blocks; design C with 32 blocks wins.

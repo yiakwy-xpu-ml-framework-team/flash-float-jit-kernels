@@ -17,7 +17,8 @@ This repository is complementary of "FlashFloat" with JIT Kernels
 <h2 id="highlight"> Highlight </h2>
 
 - April 27 2026, [🔥 ultra low latency topk , reduced maximum 50% 🚀 batch=1 latency for 1-M context 🎯!](#Ultra-Low-Latency-TopK-Indexer)
-  - Oct 4 2026, [📣 add support for DeepSeek V4.1 (top512/1024)](https://github.com/yiakwy-xpu-ml-framework-team/flash-float-jit-kernels/pull/36, maximum 1.53x faster than [DeepSelect (sm90)](https://github.com/deepseek-ai/DeepSelect/pull/14))
+  - Oct 4 2026, [📣 add support for DeepSeek V4.1 (top512/1024)](https://github.com/yiakwy-xpu-ml-framework-team/flash-float-jit-kernels/pull/36), maximum 1.53x faster than [DeepSelect (sm90)](https://github.com/deepseek-ai/DeepSelect/pull/14)
+  - Dec 12 2026，[💻 add support for AMD strix Halo, up to 17x 🚝 faster than Torch.topk](https://github.com/yiakwy-xpu-ml-framework-team/flash-float-jit-kernels/pull/39)
 
 - May 15 2026, [⚡ thunder muon : symmetric gemm , up to 1.88x 💥 acceleration for low batch GEMM, onchip splitk bulk reduction supported 📣](https://github.com/yiakwy-xpu-ml-framework-team/flash-float-jit-kernels/blob/main/docs/ThunderMuon/symmetric_gemm.md)
 
