@@ -12,17 +12,18 @@
 //   - no cluster barriers.
 //
 // After benchmarking we denied TMA streaming to hide partial hist reduction.
-// The long-row fallback (topk_fb_small_k.cuh) takes over for L > 16384.
+// The long-row fallback (top_small_k_fb.cuh) takes over for L > 16384.
 //
 // The monotonic keys, 256-bin suffix scan, threshold search, candidate
 // refinement digits and the final (value,index) bitonic sort live in
 // topk_common.cuh and are shared with the long-row fallback.  This kernel now
 // uses the same raw monotonic fp16 coarse key + float32 residual rounds as
-// topk_fb_small_k.cuh, so the host dispatcher can feed both raw logits and the
+// top_small_k_fb.cuh, so the host dispatcher can feed both raw logits and the
 // legacy shifted domain without reinterpreting the input.
 // ---------------------------------------------------------------------------
 
 #include "topk_common.cuh"
+#include "topk_trace_macros.h"
 
 // Maximum row length handled by this path.
 constexpr int SMALL_K_MAX_L = 16384;
@@ -35,15 +36,10 @@ constexpr int SMALL_K_MAX_L = 16384;
 #define SMALL_K_CAP 8192
 #endif
 
-#ifndef SMALL_K_PROFILE
-#define SMALL_K_PROFILE 0
-#endif // SMALL_K_PROFILE
-
 template <int TopK, bool Sorted = false>
 __global__ __launch_bounds__(kThreadsPerBlock)
 void topk_kernel_small_k(
-    const FastTopKParams params, int64_t* __restrict__ out64,
-    float* __restrict__ values_out) {
+    const FastTopKParams params, float* __restrict__ values_out) {
   const auto& [input, row_starts, indices, lengths, input_stride] = params;
 
   const auto bid = static_cast<uint64_t>(blockIdx.x);
@@ -91,7 +87,6 @@ void topk_kernel_small_k(
                           ~static_cast<uint32_t>(s_sort[tx] >> 32))
                     : -INFINITY;
         }
-        if (out64 != nullptr) out64[tx] = static_cast<int64_t>(result);
       }
     } else {
       for (int i = tx; i < TopK; i += BLOCK_SIZE) {
@@ -99,7 +94,6 @@ void topk_kernel_small_k(
         if (values_out != nullptr) {
           values_out[i] = idx >= 0 ? score[idx + row_start] : -INFINITY;
         }
-        if (out64 != nullptr) out64[i] = static_cast<int64_t>(idx);
       }
     }
   };
@@ -138,10 +132,14 @@ void topk_kernel_small_k(
   s_idx[1] = reinterpret_cast<unsigned*>(sk_ptr);
   sk_ptr += (size_t)SMALL_K_CAP * sizeof(unsigned);
 
-#if SMALL_K_PROFILE
-  unsigned long long mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0, mt4 = 0;
-  if (tx == 0) mt0 = clock64();
-#endif // SMALL_K_PROFILE
+  TOPK_TRACE_DECL(hist);
+  TOPK_TRACE_DECL(suffix);
+  TOPK_TRACE_DECL(collect);
+  TOPK_TRACE_DECL(refine);
+  TOPK_TRACE_DECL(sort);
+  TOPK_TRACE_DECL(total);
+  TOPK_TRACE_BEGIN(total);
+  TOPK_TRACE_BEGIN(hist);
 
   if (tx < RADIX + 1) {
     s_hist[0][tx] = 0;
@@ -185,9 +183,8 @@ void topk_kernel_small_k(
   }
   __syncthreads();
 
-#if SMALL_K_PROFILE
-  if (tx == 0) mt1 = clock64();
-#endif // SMALL_K_PROFILE
+  TOPK_TRACE_END(hist);
+  TOPK_TRACE_BEGIN(suffix);
 
   if (tx < WARP_SIZE) {
     topk_common::warp_suffix_sum_256(s_hist[0], s_hist[1], lane_id);
@@ -202,9 +199,8 @@ void topk_kernel_small_k(
   const int threshold_bin = s_threshold_bin;
   int global_remainder = TopK - s_hist[1][threshold_bin + 1];
 
-#if SMALL_K_PROFILE
-  if (tx == 0) mt2 = clock64();
-#endif // SMALL_K_PROFILE
+  TOPK_TRACE_END(suffix);
+  TOPK_TRACE_BEGIN(collect);
 
   const bool want_cand = global_remainder > 0;
   if (tx < RADIX) {
@@ -252,16 +248,15 @@ void topk_kernel_small_k(
   }
   __syncthreads();
 
-#if SMALL_K_PROFILE
-  if (tx == 0) mt3 = clock64();
-#endif // SMALL_K_PROFILE
+  TOPK_TRACE_END(collect);
+  TOPK_TRACE_BEGIN(refine);
 
   int* out_ptr = indice + (TopK - global_remainder);
   int rem = global_remainder;
   int sub_cur = 0;
 
   // Refine the boundary bucket with the same exact float32 key bytes as
-  // topk_fb_small_k.cuh.  No int(x) residual rescaling: raw scores are exact.
+  // top_small_k_fb.cuh.  No int(x) residual rescaling: raw scores are exact.
   for (int round = 0; round < topk_common::kRefineRounds && rem > 0; ++round) {
     const int scan_size = s_num_in[sub_cur];
     const int shift = topk_common::kRefineShift - (round << 3);
@@ -319,10 +314,6 @@ void topk_kernel_small_k(
     sub_cur = sub_next;
   }
 
-#if SMALL_K_PROFILE
-  if (tx == 0) mt4 = clock64();
-#endif // SMALL_K_PROFILE
-
   if (rem > 0) {
     // Exact 32-bit ties: any of the remaining candidates is a valid pick.
     const unsigned* s_idx_fin = s_idx[sub_cur];
@@ -338,21 +329,24 @@ void topk_kernel_small_k(
     __syncthreads();
   }
 
-#if SMALL_K_PROFILE
-  if (bid == 0 && tx == 0) {
-    unsigned long long mt5 = clock64();
-    printf("[smallk k=%d L=%d] pass1=%llu suffix=%llu collect=%llu refine=%llu final=%llu tot=%llu ticks\n",
-           TopK, length, mt1 - mt0, mt2 - mt1, mt3 - mt2, mt4 - mt3, mt5 - mt4, mt5 - mt0);
-  }
-#endif // SMALL_K_PROFILE
+  TOPK_TRACE_END(refine);
 
+#if TOPK_TRACE
+  if constexpr (Sorted) TOPK_TRACE_BEGIN(sort);
+#endif
   __syncthreads();
   write_result();
+#if TOPK_TRACE
+  if constexpr (Sorted) TOPK_TRACE_END(sort);
+  __syncthreads();
+  TOPK_TRACE_END(total);
+  TOPK_TRACE_REPORT("top_small_k", TopK, length);
+#endif
 }
 
 template <int TopK, bool Sorted = false>
 bool launch_topk_kernel_small_k(
-    const FastTopKParams& params, int B, int64_t* out64, float* values_out,
+    const FastTopKParams& params, int B, float* values_out,
     cudaStream_t stream) {
   constexpr size_t smem = (size_t)SMALL_K_MAX_L + 2 * (size_t)SMALL_K_CAP * sizeof(float) +
                           2 * (size_t)SMALL_K_CAP * sizeof(unsigned);
@@ -368,7 +362,7 @@ bool launch_topk_kernel_small_k(
     return false;
   }
   topk_kernel_small_k<TopK, Sorted><<<B, kThreadsPerBlock, smem, stream>>>(
-      params, out64, values_out);
+      params, values_out);
   return cudaGetLastError() == cudaSuccess;
 }
 

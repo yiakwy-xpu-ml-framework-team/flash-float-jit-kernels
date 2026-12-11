@@ -19,12 +19,34 @@ a padded, stride-aligned buffer.
 
 import itertools
 import os
+import sys
+from pathlib import Path
 from typing import Optional
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import torch
-import triton
-import triton.testing
-from sgl_kernel import fast_topk_v2
+
+try:
+    import triton
+    import triton.testing
+
+    HAS_TRITON = True
+except Exception as _e:  # pragma: no cover - triton is only used for timing
+    triton = None
+    HAS_TRITON = False
+    print(f"[bench] triton unavailable, using torch.cuda.Event timing: {_e}")
+
+try:
+    from sgl_kernel import fast_topk_v2
+
+    HAS_SGL_KERNEL = True
+except Exception as _e:  # pragma: no cover - optional dependency
+    fast_topk_v2 = None
+    HAS_SGL_KERNEL = False
+    print(f"[bench] sgl_kernel.fast_topk_v2 unavailable, skipping: {_e}")
 
 from jit_kernel.topk_indexer import fast_topk_v3
 
@@ -340,7 +362,7 @@ def calculate_diff(bs, k, seq_len, has_row_starts, dist="uniform"):
         tag=tag,
     )
 
-    if k == 2048:
+    if k == 2048 and HAS_SGL_KERNEL:
         # sglang fast_topk_v2 only supports k==2048
         _ = fast_topk_v2(score, lengths, k, row_starts=row_starts)
 
@@ -373,15 +395,33 @@ def calculate_diff(bs, k, seq_len, has_row_starts, dist="uniform"):
 # ---------------------------------------------------------------------------
 def _ms(fn, cudagraph=True):
     """Median latency in milliseconds."""
-    quantiles = [0.5, 0.2, 0.8]
-    if cudagraph:
-        r = triton.testing.do_bench_cudagraph(fn, quantiles=quantiles)
-    else:
-        r = triton.testing.do_bench(fn, quantiles=quantiles)
-    return r[0] if isinstance(r, (list, tuple)) else r
+    if HAS_TRITON:
+        quantiles = [0.5, 0.2, 0.8]
+        if cudagraph:
+            r = triton.testing.do_bench_cudagraph(fn, quantiles=quantiles)
+        else:
+            r = triton.testing.do_bench(fn, quantiles=quantiles)
+        return r[0] if isinstance(r, (list, tuple)) else r
+
+    # Standalone fallback: no triton / no CUDA-graph benchmark helper.
+    for _ in range(10):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(100):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / 100
 
 
-PROVIDERS = ["torch", "radix_2602", "radix", "deep_select"]
+PROVIDERS = ["torch", "radix_2602"]
+if HAS_SGL_KERNEL:
+    PROVIDERS.append("radix")
+if HAS_DEEP_SELECT:
+    PROVIDERS.append("deep_select")
 
 
 def bench_one(bs, k, seq_len, has_row_starts, dist="uniform"):
@@ -403,7 +443,7 @@ def bench_one(bs, k, seq_len, has_row_starts, dist="uniform"):
         lambda: fast_topk_v3(score, lengths, k, row_starts=row_starts)
     )
 
-    if k == 2048:
+    if k == 2048 and HAS_SGL_KERNEL:
         results["radix"] = _ms(
             lambda: fast_topk_v2(score, lengths, k, row_starts=row_starts)
         )
