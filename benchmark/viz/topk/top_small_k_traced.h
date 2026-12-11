@@ -2,7 +2,7 @@
 // Benchmark-only stage-trace entry.
 //
 // Include graph (explicit and one-way):
-//   benchmark/viz/top_small_k_traced.h
+//   benchmark/viz/topk/top_small_k_traced.h
 //     -> jit_kernel/csrc/topk_indexer/topk_trace_macros.h
 //     -> (when TOPK_TRACE_BENCH_CONTEXT is defined)
 //          top_small_k.cuh / strix_halo/top_small_k_fb.cuh
