@@ -214,6 +214,44 @@ __device__ __forceinline__ void warp_suffix_sum_256(
   }
 }
 
+// Block-wide BASE-step inclusive suffix sum over the 256 bins.  Kept for the
+// multi-CTA / harnessed CUDA paths; single-CTA kernels use the one-wave
+// warp_suffix_sum_256 above.  The result lands in s_hist_buf[ITERATIONS & 1],
+// i.e. s_hist_buf[0] for BASE in {2,4,16} and s_hist_buf[1] for BASE=256.
+// BASE is a compile-time choice; only the values that divide 256 are valid.
+template <int BASE>
+__device__ __forceinline__ void radix_prefix_sum(
+    int s_hist_buf[2][kRadix + 128], const int tx) {
+  static_assert((BASE & (BASE - 1)) == 0, "BASE must be a power of 2");
+  static_assert(
+      BASE == 2 || BASE == 4 || BASE == 16 || BASE == kRadix,
+      "radix_prefix_sum supports BASE 2, 4, 16, or 256");
+
+  constexpr int ITERATIONS = (BASE == 2) ? 8 : (BASE == 4) ? 4 : (BASE == 16) ? 2 : 1;
+
+  int base_pow = 1;
+
+#pragma unroll
+  for (int i = 0; i < ITERATIONS; ++i) {
+    const int k = i & 1;
+    if (tx < kRadix) {
+      int value = s_hist_buf[k][tx];
+
+#pragma unroll(BASE - 1)
+      for (int j = 1; j < BASE; ++j) {
+        int offset = j * base_pow;
+        if (tx + offset < kRadix) {
+          value += s_hist_buf[k][tx + offset];
+        }
+      }
+
+      s_hist_buf[k ^ 1][tx] = value;
+    }
+    base_pow *= BASE;
+    __syncthreads();
+  }
+}
+
 // Find the bin with suffix[bin] > target && suffix[bin+1] <= target.
 __device__ __forceinline__ int find_threshold_bin(
     const int* suffix, int target, int tx) {

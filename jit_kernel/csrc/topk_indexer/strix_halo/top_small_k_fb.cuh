@@ -1,36 +1,67 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fallback small-k single-CTA top-k for long rows: B=1, 16384 < L <= 200000,
-// k in {512, 1024}.  ("fb" = fallback; the short-row path is top_small_k.cuh.)
+// Fused small-k top-k, one CTA per row: 1 <= B <= 32, 0 < L <= 200000,
+// k in {512, 1024, 2048}.  One algorithm, one kernel symbol, one LDS budget.
 //
-// This is the long-row sibling of `top_small_k.cuh` (which is limited to
-// L <= 16384 and caches one 8-bit bin per element in LDS).  At L = 184832 that
-// bin cache alone would need 180 KiB, so the long-row path cannot reuse it.
-// The portable helpers shared with the short path live in `topk_common.cuh`:
-//   * topk_common::warp_suffix_sum_256  (single-wave 256-bin suffix scan)
-//   * topk_common::find_threshold_bin   (the exact suffix > target invariant)
-//   * topk_common::hist_inc             (shared-memory increment)
-//   * topk_common::ordered_float / unordered_float / coarse_key_*
-//   * topk_common::bitonic_sort_u64     (value+index final sort)
-// plus `naive_topk_cuda` for L <= TopK identity selection.
+// Algorithm (identical for every k; only the compile-time sizes differ):
+//   1. one full-row histogram of the top 12 bits of the raw monotonic fp32 key
+//      (`ordered_float(v) >> 20`, 4096 bins) in LDS.  No row max / sub / clamp
+//      pass and no float->half conversion.
+//   2. a 2-level threshold search over those bins (256 bucket sums -> the
+//      one-wave 256-bin suffix scan -> a 16-bin suffix inside the bucket).
+//   3. one full-row collect pass: everything above the threshold bin is emitted
+//      into `out`, the boundary bucket is kept as packed
+//      (ordered-key << 32 | index) uint64 candidates in LDS (2 * 3072 = 48 KiB
+//      ping-pong) and, past that capacity, in the per-row global spill so the
+//      selection stays exact for any distribution.
+//   4. three residual rounds over the candidates - key bits 19..12 (radix 256),
+//      11..4 (radix 256) and 3..0 (radix 16).  The next round's histogram is
+//      accumulated by the current round's filter pass, and a round is skipped
+//      entirely when the remaining slots cover every candidate (`rem >= nn`).
+//      Exact 32-bit ties fill the last slots.
+//   5. `Sorted`: the selected (value, index) pairs are ordered by an in-kernel
+//      bitonic sort (TopK <= blockDim, i.e. k = 512/1024).  `Sorted == false`
+//      compiles the sort out.  k=2048 sorted is not offered (2048 > blockDim).
 //
-// New here is only the long-row machinery:
-//   1. one full-row 8-bit histogram of the raw monotonic fp16 key
-//      (no row max / sub / clamp pass),
-//   2. one full-row emit pass that writes everything above the coarse
-//      threshold and keeps the boundary bucket as compact uint32 indices.
-//      The first kSmallKFbCandCap candidates go to LDS; every candidate is
-//      also written to a persistent global scratch buffer (2 * L uint64), so a
-//      boundary bucket bigger than LDS never needs a rescan and the selection
-//      stays exact for any distribution,
-//   3. four 8-bit residual rounds over those candidates (full float32 key),
-//   4. an in-kernel bitonic sort of the selected (value, index) keys so the
-//      caller does not need torch.sort.  `Sorted == false` compiles the sort
-//      out entirely.
+// `if constexpr` appears only for the compile-time sizing (candidate values are
+// uint64 for every k) and for the sorted/unsorted epilogue; there is no second
+// algorithm and no k-specific body.
+//
+// The portable helpers live in `topk_common.cuh` (suffix scan, keys, bitonic
+// sort) plus `naive_topk_cuda` for the L <= TopK identity selection.
 //
 // On gfx1151, top_small_k caches L keys in LDS (~144 KiB at L=16384), which
-// exceeds the 64 KiB LDS budget. top_small_k_fb keeps LDS fixed at ~48 KiB and
-// uses 2*L*8 B of HBM only for boundary-candidate spill, so it covers B=1,
-// L <= 200000.
+// exceeds the 64 KiB LDS budget, so this long-row sibling keeps LDS fixed at
+// 48 KiB dynamic and spills only boundary candidates to HBM.  Long few-row
+// k=2048 rows are declined by the host dispatcher and take the harnessed row
+// split (strix_halo/topk_harnessed_fb.cuh) instead.
+//
+// Design alternatives that were implemented and measured on this box (the
+// retired two-body version is kept out-of-tree as top_small_k_fb_ref.cuh):
+//
+//   stage        default here                      alternative measured
+//   coarse key   12-bit int, 4096 bins, 3 rounds   8-bit fp16 top byte +
+//                                                  256 bins + 4 rounds
+//   histogram    1 x 4096 + plain LDS atomic       32 x 256 wave-private +
+//                                                  cross-wave reduction
+//   candidates   packed (key,index) u64 in LDS      u32 index in LDS and a
+//               2 x 3072, overflow to g_row         score[idx] gather/round
+//   overflow     g_row only when n > 3072          every candidate written to
+//                                                  g_row unconditionally
+//   sorted       in-kernel bitonic (k<=1024)       no sorted for k=2048
+//
+// The 12-bit path is the default: in the measured matrix it is 5-30% faster
+// for k=512/1024 (median 1.05-1.06x, up to 1.42x on many-row/residual cases),
+// neutral-to-faster for k=2048, and the packed candidates remove the random
+// gather.  The 8-bit fp16 mapping was faster only on a few B=1/B=8 sorted
+// rows (2-5%); not enough to justify a second body or a runtime split.
+// The histogram comment in the body records why one 4096-bin copy beats the
+// 32 wave-private 256-bin layout once the key is 12 bits.
+//
+// Shape note: on very short rows (B>1, L <= 4096) the 12-bit prologue (4096-bin
+// init + 2-level 256+16 threshold) costs 8-11% more than the old 256-bin path;
+// the per-element savings only take over as L grows (L >= 16384, and clearly at
+// L >= 65536).  A B=1, L=1024 row is ~10 us and a 5-iteration burst can jitter
+// 0.011-0.020 ms; use >=100 iterations for those rows.
 #pragma once
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -45,14 +76,10 @@
 namespace amdgpu {
 
 constexpr int kSmallKFbMaxL = 200000;
+constexpr int kSmallKFbMaxB = 32;
 constexpr int kSmallKFbThreads = 1024;
 constexpr int kSmallKFbRadix = topk_common::kRadix;
 constexpr int kSmallKFbWarpSize = topk_common::kWarpSize;
-// Compact boundary-bucket indices kept in LDS (two ping-pong buffers).
-// 2 * 6144 * 4 B = 48 KiB, which fits the 64 KiB gfx1151 LDS together with
-// the reduced histogram/suffix.  Larger buckets use the global spill buffer.
-constexpr int kSmallKFbCandCap = 6144;
-constexpr int kSmallKFbHistCopies = kSmallKFbThreads / kSmallKFbWarpSize;
 
 // Keep the algorithm's familiar names local to this namespace.
 constexpr int RADIX = kSmallKFbRadix;
@@ -60,32 +87,60 @@ constexpr int WARP_SIZE = kSmallKFbWarpSize;
 
 static_assert(kSmallKFbThreads % WARP_SIZE == 0, "CTA must be whole waves");
 
-// Coarse-key choice and residual-round depth are shared with the short path
-// in topk_common.cuh (TOPK_COMMON_COARSE_FP16, default ordered fp16 top byte).
-constexpr int kSmallKFbRefineRounds = topk_common::kRefineRounds;
-constexpr int kSmallKFbRefineShift = topk_common::kRefineShift;
+// 12-bit coarse key: sign + 8 exponent + 3 mantissa bits of the monotonic fp32
+// key, kept as 4096 LDS bins (16 KiB, aliased with the candidate arena).
+constexpr int kSmallKFbCoarseBins = 4096;
+constexpr int kSmallKFbCoarseBuckets = 256;      // 4096 = 256 x 16
+constexpr int kSmallKFbCoarseBucketWidth = 16;
+// Residual rounds after the coarse key: bits 19..12, 11..4 (radix 256) and
+// 3..0 (radix 16).
+constexpr int kSmallKFbRefineRounds = 3;
+
+static_assert(kSmallKFbCoarseBins ==
+                  kSmallKFbCoarseBuckets * kSmallKFbCoarseBucketWidth,
+              "");
+
+// Candidate capacity per ping-pong LDS buffer.  n > cap (a boundary bucket
+// wider than 3072) takes the exact global-spill path.  The old
+// TOPK_2048_LDS_CAP name is kept as an alias for existing tuning scripts.
+#ifndef TOPK_SMALLK_LDS_CAP
+
+#ifdef TOPK_2048_LDS_CAP
+#define TOPK_SMALLK_LDS_CAP TOPK_2048_LDS_CAP
+#else
+#define TOPK_SMALLK_LDS_CAP 3072
+#endif // TOPK_2048_LDS_CAP
+
+#endif // TOPK_SMALLK_LDS_CAP
+
+constexpr int kSmallKFbLdsCap = TOPK_SMALLK_LDS_CAP;
+
+static_assert(kSmallKFbCoarseBins * (int)sizeof(int) <=
+                  2 * kSmallKFbLdsCap * (int)sizeof(uint64_t),
+              "the histogram must alias the candidate arena");
 
 constexpr size_t small_k_fb_smem_bytes() {
-  const size_t cand = 2ull * kSmallKFbCandCap * sizeof(uint32_t);
-  const size_t hist = (size_t)kSmallKFbHistCopies * RADIX * sizeof(int);
-  const size_t sort512 = (size_t)512 * sizeof(uint64_t);
-  const size_t sort1024 = (size_t)1024 * sizeof(uint64_t);
+  const size_t cand = 2ull * kSmallKFbLdsCap * sizeof(uint64_t);  // 48 KiB
+  const size_t hist = (size_t)kSmallKFbCoarseBins * sizeof(int);  // 16 KiB
+  const size_t sortmax = (size_t)kSmallKFbThreads * sizeof(uint64_t);  // 8 KiB
   size_t m = cand > hist ? cand : hist;
-  if (sort512 > m) m = sort512;
-  if (sort1024 > m) m = sort1024;
+  if (sortmax > m) m = sortmax;
   return m;
 }
 
-// Persistent candidate spill, grow-only and process-global (B == 1, so only
-// one row can be in flight).  Each entry is (ordered-key << 32) | index, so the
-// large-bucket refinement reads it coalesced instead of gathering score[idx].
-// Allocated on the first call, never inside a CUDA/HIP graph capture.  Callers
-// must not run two small_k_fb launches concurrently on different streams (the
-// same constraint as the 3-stage fallback scratch).
-inline uint64_t* small_k_fb_candidate_workspace(int length) {
+// Persistent candidate overflow buffer: grow-only, process-level global, sliced by row.
+// Each entry is (ordered-key << 32) | index, so the large-bucket refinement
+// reads this buffer coalesced instead of random gathering score[idx].  The buffer is allocated
+// lazily on the first call and reused (grow-only) afterwards.  
+// 
+// HipMalloc is not capturable, so callers must warm this path before CUDA/HIP graph capture;
+// allocation must never happen during capture.   
+// 
+// Each row uses 2 * width entries; row b owns the [b*2*width, (b+1)*2*width) slice.
+inline uint64_t* small_k_fb_candidate_workspace(int B, int width) {
   static uint64_t* ws = nullptr;
   static size_t cap = 0;
-  const size_t need = 2ull * (size_t)length;
+  const size_t need = 2ull * (size_t)B * (size_t)width;
   if (need > cap) {
     if (ws != nullptr) {
       hipFree(ws);
@@ -101,66 +156,161 @@ inline uint64_t* small_k_fb_candidate_workspace(int length) {
   return ws;
 }
 
+__device__ __forceinline__ uint64_t pack_key_idx(uint32_t ord, int idx) {
+  return (static_cast<uint64_t>(ord) << 32) | static_cast<uint32_t>(idx);
+}
+
+// One-wave inclusive suffix sum over the 256-bin histogram with the
+// "suffix[bin] > target && suffix[bin+1] <= target" selection fused in
+// registers: 
+//  - no second LDS pass, 
+//  - no extra block barrier, 
+// and the count strictly above the selected bin (suffix[bin+1]) comes out for free：
+//   bin   = selected bin, or -1 when the whole histogram fits (defensive).
+//   above = suffix[bin+1].
+__device__ __forceinline__ void warp_suffix_threshold_256(
+    const int* __restrict__ hist, int target, int lane, int& bin, int& above) {
+  constexpr int kBins = topk_common::kRadix / topk_common::kWarpSize;
+  static_assert(topk_common::kRadix % topk_common::kWarpSize == 0, "radix");
+  int loc[kBins];
+#pragma unroll
+  for (int j = 0; j < kBins; ++j) loc[j] = hist[lane * kBins + j];
+
+  int within[kBins];
+  int acc = 0;
+#pragma unroll
+  for (int j = kBins - 1; j >= 0; --j) {
+    acc += loc[j];
+    within[j] = acc;
+  }
+  const int lane_total = acc;
+
+  int x = lane_total;
+#pragma unroll
+  for (int off = 1; off < topk_common::kWarpSize; off <<= 1) {
+    const int t = topk_common::shfl_down(x, off);
+    if (lane + off < topk_common::kWarpSize) x += t;
+  }
+  const int excl = x - lane_total;  // sum of every lane above this one
+
+  int my_bin = -1;
+  int my_above = 0;
+#pragma unroll
+  for (int j = 0; j < kBins; ++j) {
+    const int suf_here = within[j] + excl;
+    // suffix of the *next* bin: the following slot in this lane, or `excl`
+    // itself when this lane holds the last bin of the range.
+    const int suf_next = (j + 1 < kBins) ? within[j + 1] + excl : excl;
+    if (suf_here > target && suf_next <= target) {
+      my_bin = lane * kBins + j;
+      my_above = suf_next;
+    }
+  }
+  // Exactly one bin can match; fold the hit to lane 0 (no-op otherwise).
+#pragma unroll
+  for (int off = 1; off < topk_common::kWarpSize; off <<= 1) {
+    const int ob = topk_common::shfl_xor(my_bin, off);
+    const int oa = topk_common::shfl_xor(my_above, off);
+    if (ob >= 0 && (my_bin < 0 || ob < my_bin)) {
+      my_bin = ob;
+      my_above = oa;
+    }
+  }
+  bin = my_bin;
+  above = my_above;
+}
+
 // ---------------------------------------------------------------------------
-// One CTA per row.  TopK is the *padded* bucket (512 or 1024).  `values_out`
-// may be nullptr; when non-null the selected raw values are written (in final
-// output order), which removes the post-kernel gather from the Python adapter.
+// The single body.  `TopK` is the padded bucket (512, 1024 or 2048) and only
+// sizes things at compile time; `Sorted` adds the final bitonic sort.
 // ---------------------------------------------------------------------------
 template <int TopK, bool Sorted>
-__global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
+__device__ __forceinline__ void topk_small_k_fb_body(
     FastTopKParams params,
-    float* __restrict__ values_out,
+    float* __restrict__ values_base,
     uint64_t* __restrict__ g_cand) {
+  static_assert(!Sorted || TopK <= kSmallKFbThreads,
+                "sorted output needs TopK <= blockDim (k=2048 unsupported)");
   const auto& [input, row_starts, indices, lengths, input_stride] = params;
-  const int length = lengths[0];
-  int32_t* __restrict__ out = indices;
+  const int bid = blockIdx.x;
+  const int length = lengths[bid];
+  const int row_start = row_starts == nullptr ? 0 : row_starts[bid];
+  int32_t* __restrict__ out = indices + (size_t)bid * TopK;
   const float* __restrict__ score =
-      input + (row_starts == nullptr ? 0 : row_starts[0]);
+      input + (size_t)bid * input_stride + row_start;
+  uint64_t* __restrict__ g_row =
+      g_cand + (size_t)bid * 2 * (size_t)input_stride;
+  float* __restrict__ values =
+      values_base == nullptr ? nullptr : values_base + (size_t)bid * TopK;
   const int tx = threadIdx.x;
   constexpr int BLOCK = kSmallKFbThreads;
-  constexpr int CAP = kSmallKFbCandCap;
+  constexpr int BINS = kSmallKFbCoarseBins;
+  constexpr int BUCKETS = kSmallKFbCoarseBuckets;
+  constexpr int BUCKET_WIDTH = kSmallKFbCoarseBucketWidth;
+  constexpr int ROUNDS = kSmallKFbRefineRounds;
+  constexpr int CAP = kSmallKFbLdsCap;
+  constexpr int kBinsPerLane = RADIX / WARP_SIZE;
   const int lane = tx & (WARP_SIZE - 1);
-  const int wave = tx / WARP_SIZE;
-  __shared__ int s_hist[RADIX];
-  __shared__ int s_suffix[RADIX + 1];
+  __shared__ int s_hist[RADIX];  // bucket sums, then refine histograms
   __shared__ int s_th_coarse;
+  __shared__ int s_above_bucket;
   __shared__ int s_th_refine;
   __shared__ int s_num;
   __shared__ int s_next;
   __shared__ int s_fill;
-  extern __shared__ __align__(16) uint32_t s_arena[];
+  __shared__ int s_emit;
+  __shared__ int s_ties;
+  extern __shared__ __align__(16) uint32_t s_arena_u32[];
+  int* s_hist12 = reinterpret_cast<int*>(s_arena_u32);  // 4096 bins, 16 KiB
+  uint64_t* s_cand0 = reinterpret_cast<uint64_t*>(s_arena_u32);
+  uint64_t* s_cand1 = s_cand0 + CAP;
+
+  TOPK_TRACE_DECL(hist);
+  TOPK_TRACE_DECL(suffix);
+  TOPK_TRACE_DECL(collect);
+  TOPK_TRACE_DECL(refine);
+  TOPK_TRACE_DECL(sort);
+  TOPK_TRACE_DECL(total);
 
   // ---------------------------------------------------------------------
-  // Row shorter than the padded top-k: identity selection.  The sorted
-  // variant still has to order the values, which the bitonic path handles.
+  // [1] Short row / sorted selection.
+  //     L <= TopK is the identity permutation, so native_topk_cuda is enough
+  //     (the same helper the short-row top_small_k.cuh uses).  Sorted output
+  //     is a separate concern: the in-kernel bitonic sort below orders the
+  //     selected (value, index) pairs; k=2048 sorted is declined by the host
+  //     launcher because TopK > blockDim.
   // ---------------------------------------------------------------------
   if (length <= TopK) {
     if constexpr (!Sorted) {
       naive_topk_cuda(score, out, length, TopK);
-      if (tx < TopK) {
-        const int idx = out[tx];
-        if (values_out != nullptr) {
-          values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
+      if (values != nullptr) {
+        for (int i = tx; i < TopK; i += BLOCK) {
+          const int idx = out[i];
+          values[i] = idx >= 0 ? score[idx] : -INFINITY;
         }
       }
       return;
     } else {
-      uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena);
+      uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena_u32);
       uint64_t v = ~0ull;
       if (tx < length) {
         const uint32_t ord = topk_common::ordered_float(score[tx]);
         v = (static_cast<uint64_t>(~ord) << 32) | static_cast<uint32_t>(tx);
       }
-      if (tx < TopK) s_sort[tx] = v;
+
+      if (tx < TopK) { 
+        s_sort[tx] = v; 
+      }
       __syncthreads();
+
       topk_common::bitonic_sort_u64<(uint32_t)TopK>(s_sort);
+
       if (tx < TopK) {
         const uint32_t idx = static_cast<uint32_t>(s_sort[tx]);
         const bool valid = idx < static_cast<uint32_t>(length);
-        const int32_t result = valid ? static_cast<int32_t>(idx) : -1;
-        out[tx] = result;
-        if (values_out != nullptr) {
-          values_out[tx] = valid
+        out[tx] = valid ? static_cast<int32_t>(idx) : -1;
+        if (values != nullptr) {
+          values[tx] = valid
               ? topk_common::unordered_float(
                     ~static_cast<uint32_t>(s_sort[tx] >> 32))
               : -INFINITY;
@@ -170,9 +320,11 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
     }
   }
 
-  uint32_t* s_cand0 = s_arena;
-  uint32_t* s_cand1 = s_arena + CAP;
-
+  // ---------------------------------------------------------------------
+  // [2] Full-row scan.  float4 body plus a scalar prologue/tail; identical for
+  //     every k.  Both the coarse histogram and the collect pass use it, so
+  //     the two streaming passes have the same access pattern.
+  // ---------------------------------------------------------------------
   auto for_each_score = [&](auto&& body) {
     const bool aligned = (reinterpret_cast<uintptr_t>(score) & 0xF) == 0;
     const int nvec = aligned ? (length >> 2) : 0;
@@ -193,64 +345,132 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
     }
   };
 
-  // ---------------------------------------------------------------------
-  // Pass 1: 8-bit coarse histogram of the raw monotonic float key.  One
-  // private 256-bin copy per wave removes cross-wave LDS contention.
-  // ---------------------------------------------------------------------
-  TOPK_TRACE_DECL(hist);
-  TOPK_TRACE_DECL(suffix);
-  TOPK_TRACE_DECL(collect);
-  TOPK_TRACE_DECL(refine);
-  TOPK_TRACE_DECL(sort);
-  TOPK_TRACE_DECL(total);
   TOPK_TRACE_BEGIN(total);
+  TOPK_STAGE_MARK(0);
   TOPK_TRACE_BEGIN(hist);
+  TOPK_STAGE_MARK(1);
 
-  int* s_hist_w = reinterpret_cast<int*>(s_arena);
-  for (int i = tx; i < kSmallKFbHistCopies * RADIX; i += BLOCK) {
-    s_hist_w[i] = 0;
+  // -------------------------------------------------------------------
+  // [3] Coarse key + histogram.
+  //     Default: 12-bit integer key `ordered_float(v) >> 20` (sign + 8
+  //     exponent + 3 mantissa bits), 4096 LDS bins, 3 residual rounds.
+  //     Alternative measured: 8-bit fp16 top byte (topk_common::coarse_key),
+  //     256 bins, 4 residual rounds.  The 8-bit mapping is cheaper per
+  //     element but leaves a much wider boundary bucket; on the measured
+  //     matrix it lost 5-30% for k=512/1024 and was neutral for k=2048.
+  //
+  //     Histogram layout: one 4096-bin copy with plain LDS atomics.  The old
+  //     32 wave-private 256-bin copies + cross-wave reduction were faster
+  //     when the key was 8 bits and collisions were common; with 4096 bins
+  //     the collision rate is low, so the single copy wins on init, reduction
+  //     and LDS footprint (16 KiB vs 32 KiB).
+  // -------------------------------------------------------------------
+  for (int i = tx; i < BINS; i += BLOCK) {
+    s_hist12[i] = 0;
   }
   __syncthreads();
 
-  {
-    int* my_hist = s_hist_w + wave * RADIX;
-    for_each_score([&](int /*idx*/, float v) {
-      topk_common::hist_inc(&my_hist[(int)topk_common::coarse_key(v)]);
-    });
-  }
+  for_each_score([&](int /*idx*/, float v) {
+    // Plain per-lane LDS atomic.  The AOT kernel's warp-aggregated
+    // `hist_add_aggregated` needs a *per-element* ballot: hoisting the mask
+    // out of the loop makes a partial wave count 32 for its single active
+    // lane (L not a multiple of 4 * BLOCK), over-counting the histogram and
+    // shifting the threshold.  With 4096 bins collisions are rare, so the
+    // plain atomic is competitive and much harder to get wrong.
+    atomicAdd(&s_hist12[static_cast<int>(topk_common::ordered_float(v) >> 20)],
+              1);
+  });
   __syncthreads();
+  TOPK_TRACE_END(hist);
+  TOPK_STAGE_MARK(2);
+  TOPK_TRACE_BEGIN(suffix);
 
-  if (tx < RADIX) {
+  // Bucket sums (256 x 16 bins) then the existing one-wave 256-bin suffix scan
+  // to find the bucket, then a 16-bin suffix inside that bucket.
+  if (tx < BUCKETS) {
     int total = 0;
 #pragma unroll
-    for (int w = 0; w < kSmallKFbHistCopies; ++w) {
-      total += s_hist_w[w * RADIX + tx];
+    for (int j = 0; j < BUCKET_WIDTH; ++j) {
+      total += s_hist12[tx * BUCKET_WIDTH + j];
     }
     s_hist[tx] = total;
   }
   __syncthreads();
-  TOPK_TRACE_END(hist);
-  TOPK_TRACE_BEGIN(suffix);
 
   if (tx < WARP_SIZE) {
-    topk_common::warp_suffix_sum_256(s_hist, s_suffix, lane);
+    int th = -1, above = 0;
+    warp_suffix_threshold_256(s_hist, TopK, lane, th, above);
+    if (lane == 0) {
+      s_th_coarse = th < 0 ? 0 : th;
+      s_above_bucket = above;
+    }
   }
   __syncthreads();
 
-  if (tx == 0) s_th_coarse = 0;
-  if (topk_common::find_threshold_bin(s_suffix, TopK, tx) >= 0) {
-    s_th_coarse = tx;
+  TOPK_STAGE_MARK(3);  // bucket sums + 256-bin suffix done
+
+  const int bucket = s_th_coarse;
+  const int above_bucket = s_above_bucket;
+  // 16-bin suffix scan inside the threshold bucket (one wave, lane < 16).
+  if (tx < BUCKET_WIDTH) {
+    const int* h = s_hist12 + bucket * BUCKET_WIDTH;
+    int acc = 0;
+    int suf[16];
+#pragma unroll
+    for (int j = 15; j >= 0; --j) {
+      acc += h[j];
+      suf[j] = acc;
+    }
+    const int target = TopK - above_bucket;
+    int my_bin = -1;
+    int my_above = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const int next = (j + 1 < 16) ? suf[j + 1] : 0;
+      if (suf[j] > target && next <= target) {
+        my_bin = j;
+        my_above = next;
+      }
+    }
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      const int ob = __shfl_xor(my_bin, off, 16);
+      const int oa = __shfl_xor(my_above, off, 16);
+      if (ob >= 0 && (my_bin < 0 || ob < my_bin)) {
+        my_bin = ob;
+        my_above = oa;
+      }
+    }
+    if (tx == 0) {
+      s_th_coarse = bucket * BUCKET_WIDTH + (my_bin < 0 ? 0 : my_bin);
+      s_above_bucket = above_bucket + my_above;
+    }
   }
   __syncthreads();
-  const int th_coarse = s_th_coarse;
+
+  TOPK_STAGE_MARK(4);  // 16-bin coarse threshold done
+
+  const int th_coarse = s_th_coarse;  // 12-bit bin
+  if (tx < RADIX) s_hist[tx] = 0;     // refine round-0 histogram
+  __syncthreads();
+
   TOPK_TRACE_END(suffix);
   TOPK_TRACE_BEGIN(collect);
+  TOPK_STAGE_MARK(5);
 
-  // ---------------------------------------------------------------------
-  // Pass 2: stream the raw logits again.  Everything strictly above the
-  // coarse threshold is a final pick; the boundary bucket is kept as compact
-  // indices (LDS first, always spilled to global so no rescan is needed).
-  // ---------------------------------------------------------------------
+  // -------------------------------------------------------------------
+  // [4] Collect.  Emit bin > th directly into out; keep bin == th as packed
+  //     (ordered-key, index) u64 candidates.  The first kSmallKFbLdsCap go to
+  //     LDS and the rest to the per-row g_row spill.
+  //
+  //     Overflow policy: g_row is written only when p >= CAP.  The retired
+  //     8-bit body wrote every boundary candidate to g_row even when it fit in
+  //     LDS (so refine could switch between the two representations); that
+  //     costs HBM traffic and is not needed here.  n > CAP still refines
+  //     directly from g_row, so the result stays exact for any distribution.
+  //     The first residual histogram (bits 19..12) is accumulated in this
+  //     same pass, removing a full candidate scan from refine.
+  // -------------------------------------------------------------------
   if (tx == 0) {
     s_num = 0;
     s_fill = 0;
@@ -258,128 +478,158 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
   __syncthreads();
 
   for_each_score([&](int idx, float v) {
-    const int bin = (int)topk_common::coarse_key(v);
+    const uint32_t ord = topk_common::ordered_float(v);
+    const int bin = static_cast<int>(ord >> 20);
     if (bin > th_coarse) {
       const int pos = atomicAdd(&s_fill, 1);
       if (pos < TopK) out[pos] = idx;
     } else if (bin == th_coarse) {
-      const uint32_t ord = topk_common::ordered_float(v);
       const int p = atomicAdd(&s_num, 1);
-      if (p < CAP) s_cand0[p] = static_cast<uint32_t>(idx);
-      g_cand[p] = (static_cast<uint64_t>(ord) << 32) |
-                  static_cast<uint32_t>(idx);
+      if (p < CAP) {
+        s_cand0[p] = pack_key_idx(ord, idx);
+      } else {
+        g_row[p] = pack_key_idx(ord, idx);
+      }
+      topk_common::hist_inc(&s_hist[(ord >> 12) & 0xFF]);
     }
   });
   __syncthreads();
 
-  const int b0 = s_fill;    // number of picks strictly above the threshold
-  const int rem = TopK - b0;
+  const int b0 = s_fill;
+  int rem = TopK - b0;
   const int n = s_num;
+  if (n > CAP) {
+    for (int i = tx; i < CAP; i += BLOCK) {
+      g_row[i] = s_cand0[i];
+    }
+    __syncthreads();
+  }
   TOPK_TRACE_END(collect);
+  TOPK_STAGE_MARK(6);
   TOPK_TRACE_BEGIN(refine);
+  TOPK_STAGE_MARK(9);
 
-  // Refine over compact candidate indices, one 8-bit key byte per round.
-  // Small buckets keep only the index in LDS and recompute the key from the
-  // raw row.  Buckets above LDS capacity live in the global spill as
-  // (ordered-key, index) pairs, so their rounds are coalesced and do not
-  // gather score[] at all.
-  auto refine_candidates = [&](auto* __restrict__ buf0,
-                               auto* __restrict__ buf1,
-                               int cap,
-                               int n_in,
-                               int b_in,
-                               int rem_in) {
-    constexpr bool kHasKey = sizeof(*buf0) == 8;
-    int nn = n_in;
-    int bb = b_in;
-    int rr = rem_in;
+  // -------------------------------------------------------------------
+  // [5] Residual rounds: bits 19..12, 11..4 (radix-256) and 3..0 (radix-16).
+  //
+  //     Refine-key difference (the main reason this body replaced the old
+  //     generic one): the candidate carries its ordered key, so each round
+  //     reads a packed u64 from LDS/g_row and never gathers score[idx] from
+  //     HBM.  The old u32-index candidate needed two random score[] gathers
+  //     per candidate per round (four byte rounds), which made refine latency
+  //     bound; the focused trace dropped from ~20.5k to ~9.1k refine ticks at
+  //     B=1 L=65536.  The next round's histogram is fused into the current
+  //     filter pass, and `rem >= nn` emits the rest without a round.
+  // -------------------------------------------------------------------
+  {
+    uint64_t* buf0 = n <= CAP ? s_cand0 : g_row;
+    uint64_t* buf1 = n <= CAP ? s_cand1 : (g_row + input_stride);
+    const int cap  = n <= CAP ? CAP : (int)input_stride;
+    int nn = n;
+    int bb = b0;
     int cur = 0;
-    for (int round = 0; round < kSmallKFbRefineRounds && rr > 0 && nn > 0; ++round) {
-      auto* cand = cur == 0 ? buf0 : buf1;
-      const int shift = kSmallKFbRefineShift - (round << 3);
+    for (int round = 0; round < ROUNDS && rem > 0 && nn > 0; ++round) {
+      const int shift = round == 0 ? 12 : (round == 1 ? 4 : 0);
+      const int mask = round == 2 ? 0xF : 0xFF;
+      const bool last = (round + 1 == ROUNDS);
+      TOPK_STAGE_MARK(9 + 2 * round);
 
-      if (tx < RADIX) s_hist[tx] = 0;
-      if (tx == 0) s_next = 0;
-      __syncthreads();
-
-      for (int i = tx; i < nn; i += BLOCK) {
-        uint32_t ord;
-        if constexpr (kHasKey) {
-          ord = static_cast<uint32_t>(cand[i] >> 32);
-        } else {
-          ord = topk_common::ordered_float(score[cand[i]]);
+      // Every remaining candidate is needed: skip the histogram/threshold pass
+      // entirely.  This is the common exit after the first 8-bit round (the
+      // boundary bucket is usually empty or smaller than the slots left).
+      if (rem >= nn) {
+        if (tx == 0) s_fill = bb;
+        __syncthreads();
+        const uint64_t* cand = cur == 0 ? buf0 : buf1;
+        for (int i = tx; i < nn; i += BLOCK) {
+          const int pos = atomicAdd(&s_fill, 1);
+          if (pos < TopK) out[pos] = static_cast<int>(cand[i]);
         }
-        topk_common::hist_inc(&s_hist[(int)((ord >> shift) & 0xFF)]);
+        __syncthreads();
+        TOPK_STAGE_MARK(11 + 2 * round);
+        rem = 0;
+        break;
       }
-      __syncthreads();
 
       if (tx < WARP_SIZE) {
-        topk_common::warp_suffix_sum_256(s_hist, s_suffix, lane);
+        int th = -1, above = 0;
+        warp_suffix_threshold_256(s_hist, rem, lane, th, above);
+        if (!last) {
+#pragma unroll
+          for (int j = 0; j < kBinsPerLane; ++j) {
+            s_hist[lane * kBinsPerLane + j] = 0;
+          }
+        }
+        if (lane == 0) {
+          s_th_refine = th;
+          s_emit = above;
+          s_fill = bb;
+          s_next = 0;
+          s_ties = rem - above;
+        }
       }
-      if (tx == 0) s_th_refine = -1;
       __syncthreads();
-      if (topk_common::find_threshold_bin(s_suffix, rr, tx) >= 0) {
-        s_th_refine = tx;
-      }
-      __syncthreads();
+      TOPK_STAGE_MARK(10 + 2 * round);
 
       const int th = s_th_refine;
       if (th < 0) {  // the whole remaining bucket fits (defensive)
-        if (tx == 0) s_fill = bb;
-        __syncthreads();
         for (int i = tx; i < nn; i += BLOCK) {
-          const int idx = static_cast<int>(static_cast<uint32_t>(cand[i]));
+          const int idx = static_cast<int>(static_cast<uint32_t>(
+              (cur == 0 ? buf0 : buf1)[i]));
           const int pos = atomicAdd(&s_fill, 1);
           if (pos < TopK) out[pos] = idx;
         }
-        __syncthreads();
-        rr = 0;
+        TOPK_STAGE_MARK(11 + 2 * round);
+        rem = 0;
         break;
       }
-      const int emitted = s_suffix[th + 1];
-      auto* nxt = cur == 0 ? buf1 : buf0;
 
-      if (tx == 0) s_fill = bb;
-      __syncthreads();
-      for (int i = tx; i < nn; i += BLOCK) {
-        uint32_t ord;
-        int idx;
-        if constexpr (kHasKey) {
+      const uint64_t* cand = cur == 0 ? buf0 : buf1;
+      uint64_t* nxt = cur == 0 ? buf1 : buf0;
+      if (last) {
+        for (int i = tx; i < nn; i += BLOCK) {
           const uint64_t e = cand[i];
-          ord = static_cast<uint32_t>(e >> 32);
-          idx = static_cast<int>(static_cast<uint32_t>(e));
-        } else {
-          idx = static_cast<int>(cand[i]);
-          ord = topk_common::ordered_float(score[idx]);
+          const uint32_t ord = static_cast<uint32_t>(e >> 32);
+          const int d = static_cast<int>(ord & mask);
+          if (d > th) {
+            const int pos = atomicAdd(&s_fill, 1);
+            if (pos < TopK) out[pos] = static_cast<int>(e);
+          } else if (d == th) {
+            const int pos = atomicAdd(&s_ties, -1);
+            if (pos > 0) out[TopK - pos] = static_cast<int>(e);
+          }
         }
-        const int d = (int)((ord >> shift) & 0xFF);
-        if (d > th) {
-          const int pos = atomicAdd(&s_fill, 1);
-          if (pos < TopK) out[pos] = idx;
-        } else if (d == th) {
-          const int p = atomicAdd(&s_next, 1);
-          if (p < cap) {
-            if constexpr (kHasKey) {
-              nxt[p] = (static_cast<uint64_t>(ord) << 32) |
-                       static_cast<uint32_t>(idx);
-            } else {
-              nxt[p] = static_cast<uint32_t>(idx);
-            }
+      } else {
+        // Histogram the digit the *next* round will scan: bits 11..4 after
+        // round 0, then bits 3..0 (radix-16) after round 1.
+        const int nshift = (round == 0) ? 4 : 0;
+        const int nmask = (round == 1) ? 0xF : 0xFF;
+        for (int i = tx; i < nn; i += BLOCK) {
+          const uint64_t e = cand[i];
+          const uint32_t ord = static_cast<uint32_t>(e >> 32);
+          const int d = static_cast<int>((ord >> shift) & mask);
+          if (d > th) {
+            const int pos = atomicAdd(&s_fill, 1);
+            if (pos < TopK) out[pos] = static_cast<int>(e);
+          } else if (d == th) {
+            const int p = atomicAdd(&s_next, 1);
+            if (p < cap) nxt[p] = e;
+            topk_common::hist_inc(&s_hist[(ord >> nshift) & nmask]);
           }
         }
       }
       __syncthreads();
+      TOPK_STAGE_MARK(11 + 2 * round);
 
-      bb += emitted;
-      rr -= emitted;
+      bb += s_emit;
+      rem -= s_emit;
       nn = s_next;
       cur ^= 1;
     }
 
-    if (rr > 0 && nn > 0) {  // exact 32-bit ties: any of them is a valid pick
-      auto* cand = cur == 0 ? buf0 : buf1;
-      if (tx == 0) s_fill = bb;
-      __syncthreads();
+    TOPK_STAGE_MARK(16);
+    if (rem > 0 && nn > 0) {  // exact 32-bit ties: any of them is a pick
+      const uint64_t* cand = cur == 0 ? buf0 : buf1;
       for (int i = tx; i < nn; i += BLOCK) {
         const int idx = static_cast<int>(static_cast<uint32_t>(cand[i]));
         const int pos = atomicAdd(&s_fill, 1);
@@ -387,106 +637,117 @@ __global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
       }
       __syncthreads();
     }
-  };
-
-  if (n <= CAP) {
-    refine_candidates(s_cand0, s_cand1, CAP, n, b0, rem);
-  } else {
-    // Boundary bucket larger than LDS: ping-pong through the persistent
-    // global spill.  Capacity is `length`, so this is exact for any input.
-    refine_candidates(g_cand, g_cand + length, length, n, b0, rem);
+    TOPK_STAGE_MARK(17);
   }
   __syncthreads();
   TOPK_TRACE_END(refine);
 
-  // ---------------------------------------------------------------------
-  // Final ordering.  The unsorted instantiation stops here (no bitonic, no
-  // extra barriers).  The sorted one sorts (inverted value key, index) so
-  // equal values keep ascending indices, then optionally writes values.
-  // ---------------------------------------------------------------------
-  if constexpr (!Sorted) {
+  // -------------------------------------------------------------------
+  // [6] Epilogue.  Unsorted writes values directly from out[].  Sorted uses
+  //     one in-kernel bitonic pass over (value, index), so no torch.sort or
+  //     host-side gather is involved (k=512/1024; k=2048 > blockDim).
+  // -------------------------------------------------------------------
+  if constexpr (Sorted) {
+    TOPK_STAGE_MARK(18);
+#if TOPK_TRACE
+    TOPK_TRACE_BEGIN(sort);
+#endif
+    uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena_u32);
     if (tx < TopK) {
       const int idx = out[tx];
-      if (values_out != nullptr) {
-        values_out[tx] = idx >= 0 ? score[idx] : -INFINITY;
+      if (idx >= 0) {
+        const uint32_t ord = topk_common::ordered_float(score[idx]);
+        s_sort[tx] = (static_cast<uint64_t>(~ord) << 32) |
+                     static_cast<uint32_t>(idx);
+      } else {
+        s_sort[tx] = ~0ull;
+      }
+    }
+    __syncthreads();
+    topk_common::bitonic_sort_u64<(uint32_t)TopK>(s_sort);
+    if (tx < TopK) {
+      const uint32_t idx = static_cast<uint32_t>(s_sort[tx]);
+      const bool valid = idx < static_cast<uint32_t>(length);
+      out[tx] = valid ? static_cast<int32_t>(idx) : -1;
+      if (values != nullptr) {
+        values[tx] = valid
+            ? topk_common::unordered_float(
+                  ~static_cast<uint32_t>(s_sort[tx] >> 32))
+            : -INFINITY;
       }
     }
 #if TOPK_TRACE
     __syncthreads();
-    TOPK_TRACE_END(total);
-    TOPK_TRACE_REPORT("top_small_k_fb", TopK, length);
-    TOPK_TRACE_NOTE("  n=%d b0=%d\n", n, b0);
+
+    TOPK_TRACE_END(sort);
 #endif
-    return;
+    TOPK_STAGE_MARK(19);
+  } else if (values != nullptr) {
+    for (int i = tx; i < TopK; i += BLOCK) {
+      const int idx = out[i];
+      values[i] = idx >= 0 ? score[idx] : -INFINITY;
+    }
   }
 
+  TOPK_STAGE_MARK(23);
 #if TOPK_TRACE
-  TOPK_TRACE_BEGIN(sort);
-#endif
-  uint64_t* s_sort = reinterpret_cast<uint64_t*>(s_arena);
-  if (tx < TopK) {
-    const int idx = out[tx];
-    if (idx >= 0) {
-      const uint32_t ord = topk_common::ordered_float(score[idx]);
-      s_sort[tx] =
-          (static_cast<uint64_t>(~ord) << 32) | static_cast<uint32_t>(idx);
-    } else {
-      s_sort[tx] = ~0ull;
-    }
-  }
   __syncthreads();
-  topk_common::bitonic_sort_u64<(uint32_t)TopK>(s_sort);
-  if (tx < TopK) {
-    const uint32_t idx = static_cast<uint32_t>(s_sort[tx]);
-    out[tx] = static_cast<int32_t>(idx);
-    if (values_out != nullptr) {
-      values_out[tx] = topk_common::unordered_float(
-          ~static_cast<uint32_t>(s_sort[tx] >> 32));
-    }
-  }
-#if TOPK_TRACE
-  TOPK_TRACE_END(sort);
-  __syncthreads();
+
   TOPK_TRACE_END(total);
   TOPK_TRACE_REPORT("top_small_k_fb", TopK, length);
   TOPK_TRACE_NOTE("  n=%d b0=%d\n", n, b0);
 #endif
 }
 
+// Single kernel entry for every small-k shape: one body, one LDS budget, one
+// workspace.  `if constexpr` inside the body only sizes the candidate/epilogue
+// code (and turns the bitonic sort off for unsorted); there is no second
+// algorithm and no k-specific branch.
+template <int TopK, bool Sorted>
+__global__ __launch_bounds__(kSmallKFbThreads) void topk_small_k_fb_kernel(
+    FastTopKParams params, float* __restrict__ values_base,
+    uint64_t* __restrict__ g_cand) {
+  topk_small_k_fb_body<TopK, Sorted>(params, values_base, g_cand);
+}
+
 // Same launch shape and semantics as the short-row
 // launch_topk_kernel_small_k: return false when this device/shape cannot run
 // the fallback, true after the kernel is enqueued.  The caller (the single
-// try_launch_b1_small_k dispatcher) tries the short kernel first, then this.
+// try_launch_fused_small_k dispatcher) tries the short kernel first, then this.
 template <int TopK, bool Sorted = false>
 inline bool launch_topk_small_k_fb(
     const FastTopKParams& params,
     int B,
     float* values_out,
     cudaStream_t stream) {
-  if (B != 1 || params.input_stride <= 0 ||
-      params.input_stride > kSmallKFbMaxL) {
-    return false;
+  if constexpr (Sorted && TopK > kSmallKFbThreads) {
+    return false;  // the bitonic sort needs one thread per output slot
+  } else {
+    if (B <= 0 || params.input_stride <= 0 ||
+        params.input_stride > kSmallKFbMaxL) {
+      return false;
+    }
+    const int width = static_cast<int>(params.input_stride);
+    uint64_t* g_cand = small_k_fb_candidate_workspace(B, width);
+    constexpr size_t smem = small_k_fb_smem_bytes();
+    static const bool smem_ok = [] {
+      return cudaFuncSetAttribute(
+                 &topk_small_k_fb_kernel<TopK, Sorted>,
+                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                 (int)smem) == cudaSuccess;
+    }();
+    if (!smem_ok) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    topk_small_k_fb_kernel<TopK, Sorted><<<B, kSmallKFbThreads, smem, stream>>>(
+        params, values_out, g_cand);
+    return cudaGetLastError() == cudaSuccess;
   }
-  const int width = static_cast<int>(params.input_stride);
-  uint64_t* g_cand = small_k_fb_candidate_workspace(width);
-  constexpr size_t smem = small_k_fb_smem_bytes();
-  static const bool smem_ok = [] {
-    return cudaFuncSetAttribute(
-               &topk_small_k_fb_kernel<TopK, Sorted>,
-               cudaFuncAttributeMaxDynamicSharedMemorySize,
-               (int)smem) == cudaSuccess;
-  }();
-  if (!smem_ok) {
-    (void)cudaGetLastError();
-    return false;
-  }
-  topk_small_k_fb_kernel<TopK, Sorted><<<1, kSmallKFbThreads, smem, stream>>>(
-      params, values_out, g_cand);
-  return cudaGetLastError() == cudaSuccess;
 }
 
 // Minimal host gate for the AMD-only fallback.  The single cross-platform
-// dispatcher (try_launch_b1_small_k in topk_indexer_radix.cu) calls this after
+// dispatcher (try_launch_fused_small_k in topk_indexer_radix.cu) calls this after
 // the portable short-row launch fails or the row is too long.
 inline bool fast_topk_small_k_fb(
     const FastTopKParams& params,
@@ -496,25 +757,28 @@ inline bool fast_topk_small_k_fb(
     int L,
     bool sorted,
     cudaStream_t stream) {
-  if (B != 1 || L <= 0 || L > kSmallKFbMaxL) return false;
+  if (B <= 0 || L <= 0 || L > kSmallKFbMaxL) return false;
   if (topk == 512) {
     return sorted
-        ? launch_topk_small_k_fb<512, true>(
-              params, B, values_out, stream)
-        : launch_topk_small_k_fb<512, false>(
-              params, B, values_out, stream);
+        ? launch_topk_small_k_fb<512, true>(params, B, values_out, stream)
+        : launch_topk_small_k_fb<512, false>(params, B, values_out, stream);
   }
   if (topk == 1024) {
     return sorted
-        ? launch_topk_small_k_fb<1024, true>(
-              params, B, values_out, stream)
-        : launch_topk_small_k_fb<1024, false>(
-              params, B, values_out, stream);
+        ? launch_topk_small_k_fb<1024, true>(params, B, values_out, stream)
+        : launch_topk_small_k_fb<1024, false>(params, B, values_out, stream);
+  }
+  if (topk == 2048) {
+    // k=2048 is unsorted only (2048 > blockDim for the bitonic sort).  This
+    // file's single-CTA kernel handles the small-L / many-row shape; long
+    // few-row rows are declined earlier and take the harnessed row split
+    // (topk_harnessed_fb.cuh).
+    return !sorted && launch_topk_small_k_fb<2048, false>(
+                           params, B, values_out, stream);
   }
   return false;
 }
 
 }  // namespace amdgpu
 
-#endif  // __HIP_PLATFORM_AMD__
-
+#endif  // defined(__HIP_PLATFORM_AMD__)

@@ -20,6 +20,12 @@
 // kernels so the two tables can be compared directly.
 #pragma once
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "strix_halo/topk_stage_trace.cuh"
+#else
+#define TOPK_STAGE_MARK(slot)
+#endif
+
 #ifndef TOPK_TRACE
 #define TOPK_TRACE 0
 #endif
@@ -44,6 +50,27 @@
     stage##_end = clock64();  \
   } while (0)
 
+#if defined(TOPK_TRACE_SPANS)
+// Start/end timestamps for every stage.  The profiler converts these to a
+// Perfetto timeline; clock64() ticks are scaled to the event-measured total.
+#define TOPK_TRACE_REPORT(kernel_name, topk_value, length_value)              \
+  do {                                                                       \
+    if (blockIdx.x == 0 && threadIdx.x == 0) {                               \
+      printf(                                                                \
+          "[SPAN] %s k=%d L=%d "                                             \
+          "hist_start=%llu hist_end=%llu "                                  \
+          "suffix_start=%llu suffix_end=%llu "                              \
+          "collect_start=%llu collect_end=%llu "                            \
+          "refine_start=%llu refine_end=%llu "                              \
+          "sort_start=%llu sort_end=%llu "                                  \
+          "total_start=%llu total_end=%llu ticks\n",                        \
+          kernel_name, topk_value, length_value,                             \
+          hist_start, hist_end, suffix_start, suffix_end,                    \
+          collect_start, collect_end, refine_start, refine_end,              \
+          sort_start, sort_end, total_start, total_end);                     \
+    }                                                                        \
+  } while (0)
+#else
 #define TOPK_TRACE_REPORT(kernel_name, topk_value, length_value)              \
   do {                                                                       \
     if (threadIdx.x == 0) {                                                  \
@@ -56,13 +83,25 @@
           sort_end - sort_start, total_end - total_start);                   \
     }                                                                        \
   } while (0)
+#endif
 
+#if defined(TOPK_TRACE_SPANS)
+// The timeline samples block 0 (SM0) only; otherwise 20 split blocks
+// interleave their printf lines and the host cannot pair a span with its row.
+#define TOPK_TRACE_NOTE(...)                 \
+  do {                                       \
+    if (blockIdx.x == 0 && threadIdx.x == 0) { \
+      printf(__VA_ARGS__);                   \
+    }                                        \
+  } while (0)
+#else
 #define TOPK_TRACE_NOTE(...)         \
   do {                               \
     if (threadIdx.x == 0) {          \
       printf(__VA_ARGS__);           \
     }                                \
   } while (0)
+#endif
 
 #else  // TOPK_TRACE
 

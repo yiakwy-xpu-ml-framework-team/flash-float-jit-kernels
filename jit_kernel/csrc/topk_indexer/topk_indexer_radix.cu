@@ -164,36 +164,6 @@ constexpr size_t SMEM_INPUT_SIZE = TOPK_MAX_CANDIDATES;
 
 constexpr size_t kSmem = 2 * SMEM_INPUT_SIZE * (sizeof(float) + sizeof(unsigned int));
 
-// BASE step radix prefix sum
-template <int BASE>
-__device__ __forceinline__ void radix_prefix_sum(int s_hist_buf[2][RADIX + 128], const int tx) {
-  static_assert((BASE & (BASE - 1)) == 0, "BASE must be a power of 2");
-
-  constexpr int ITERATIONS = (BASE == 2) ? 8 : (BASE == 4) ? 4 : (BASE == 16) ? 2 : 1;
-
-  int base_pow = 1;
-
-#pragma unroll
-  for (int i = 0; i < ITERATIONS; ++i) {
-    const int k = i & 1;
-    if (C10_LIKELY(tx < RADIX)) {
-      int value = s_hist_buf[k][tx];
-
-#pragma unroll(BASE - 1)
-      for (int j = 1; j < BASE; ++j) {
-        int offset = j * base_pow;
-        if (tx + offset < RADIX) {
-          value += s_hist_buf[k][tx + offset];
-        }
-      }
-
-      s_hist_buf[k ^ 1][tx] = value;
-    }
-    base_pow *= BASE;
-    __syncthreads();
-  }
-}
-
 template <typename Tval>
 __device__ __forceinline__ void
 atomicUpdateMaxIndex(int* index_ptr, const Tval* input_ptr, Tval* new_val_ptr, int* new_idx_ptr, int row_start) {
@@ -694,7 +664,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
   parallel_reduce_histogram(s_histogram/*src and dest*/, g_scratch/*dest*/, tx, is_split_mode, num_splits, split_idx, BLOCK_SIZE);
 
   // stage 3 : global prefix sum to cover the most likely topK (upper bound) in each block
-  const auto run_cumsum = [&] { radix_prefix_sum<2>(s_histogram_buf, tx); };
+  const auto run_cumsum = [&] { topk_common::radix_prefix_sum<2>(s_histogram_buf, tx); };
   run_cumsum();
 
   if (tx < RADIX) {
@@ -1328,10 +1298,13 @@ static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int s
 // has no thread-block clusters and no cooperative launch.
 #include "strix_halo/topk_harnessed_fb.cuh"
 
-// ROCm/Strix Halo fallback small-k path for B=1, L <= 200k, k in
-// {512, 1024}.  The header is empty on CUDA; CUDA keeps top_small_k plus its
-// own distributed fallback.  On gfx1151 the short-row 144 KiB LDS footprint
-// does not fit, so this kernel covers all B=1 / L <= 200k.
+// ROCm/Strix Halo fused small-k path for 1 <= B <= 32, L <= 200k, k in
+// {512, 1024, 2048 (unsorted)}.  The header is empty on CUDA; CUDA keeps
+// top_small_k plus its own distributed fallback.  On gfx1151 the short-row
+// 144 KiB LDS footprint does not fit, so this header covers the fused B/L
+// range one CTA per row (the k=2048 12-bit kernel lives inside it too).
+// The long-row k=2048 row split lives in strix_halo/topk_harnessed_fb.cuh and
+// is reached by declining the shape below.
 #if defined(__HIP_PLATFORM_AMD__)
 #include "strix_halo/top_small_k_fb.cuh"
 #endif
@@ -1345,7 +1318,7 @@ static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int s
 // Both kernels expose the same launch_topk_kernel_small_k-style signature and
 // return true only after enqueueing.  Returns false when neither ran; the
 // caller then keeps the existing distributed/3-stage path.
-inline bool try_launch_b1_small_k(
+inline bool try_launch_fused_small_k(
     const FastTopKParams& params,
     float* values,
     int B,
@@ -1354,11 +1327,26 @@ inline bool try_launch_b1_small_k(
     bool sorted,
     cudaStream_t stream) {
   constexpr int kSmallKMaxL = 200000;
-  if (B != 1 || L <= 0 || L > kSmallKMaxL) return false;
-  if (topk != 512 && topk != 1024) return false;
+#if defined(__HIP_PLATFORM_AMD__)
+  constexpr int kSmallKMaxB = amdgpu::kSmallKFbMaxB;
+#else
+  constexpr int kSmallKMaxB = 1;
+#endif
+  if (B <= 0 || B > kSmallKMaxB || L <= 0 || L > kSmallKMaxL) return false;
+  if (topk != 512 && topk != 1024 && topk != 2048) return false;
+
+#if defined(__HIP_PLATFORM_AMD__)
+  // Long-row split shapes for any k (512/1024/2048) are owned by the harnessed
+  // row split (topk_harnessed_fb.cuh).  The shape policy is shared with that
+  // launcher so the two never disagree; sorted output stays on the small-k
+  // bitonic path (the split is unsorted-only).
+  if (!sorted && amdgpu::use_split_kv(topk, B, L)) return false;
+#endif
 
 #if defined(SMALL_K_CTA_CTRL)
-  if (L <= SMALL_K_MAX_L) {
+  // The short-row kernel still writes values_out[tx] without a row offset;
+  // keep it B=1-only and let the fused long-row kernel handle B>1.
+  if (B == 1 && L <= SMALL_K_MAX_L) {
     if (topk == 512) {
       if (!sorted) {
         if (launch_topk_kernel_small_k<512, false>(params, B, values, stream)) {
@@ -1369,7 +1357,7 @@ inline bool try_launch_b1_small_k(
           return true;
         }
       }
-    } else {  // topk == 1024
+    } else if (topk == 1024) {
       if (!sorted) {
         if (launch_topk_kernel_small_k<1024, false>(params, B, values, stream)) {
           return true;
@@ -1435,7 +1423,7 @@ bool tvm_jit_fast_topk_launch(
   // LDS opt-in succeeds), then the fb kernel.  Both expose the same
   // launch_topk_kernel_small_k signature/semantics.
   if (small_k_fb != 0 &&
-      try_launch_b1_small_k(params, values_ptr, B, topk, L,
+      try_launch_fused_small_k(params, values_ptr, B, topk, L,
                             sort_output != 0, stream)) {
     const auto rc = cudaGetLastError();
     if (rc != cudaSuccess) {
@@ -1448,8 +1436,8 @@ bool tvm_jit_fast_topk_launch(
 #if defined(__HIP_PLATFORM_AMD__)
   {
     if (L > 0) {
-      amdgpu::fast_topk_split_kv(params, B, topk, L, stream);
-      return false;
+      return amdgpu::fast_topk_split_kv(params, B, topk, L, stream, values_ptr,
+                                        sort_output != 0);
     }
   }
 #endif
@@ -1525,7 +1513,7 @@ bool fast_topk_interface(
   // One dispatcher for both small-k kernels (same launch signature/semantics):
   // short-row first if compiled and its LDS opt-in succeeds, then the fb kernel.
   if (small_k_fb &&
-      try_launch_b1_small_k(params, values_ptr, B, topk, L,
+      try_launch_fused_small_k(params, values_ptr, B, topk, L,
                             sort_output, stream)) {
     const auto rc = cudaGetLastError();
     TORCH_CHECK(rc == cudaSuccess, "fast_topk small_k_fb failed: ",
@@ -1545,8 +1533,9 @@ bool fast_topk_interface(
   if (!use_cuda_fallback) {
     const int L_amdgpu = static_cast<int>(score.size(1));
     if (L_amdgpu > 0) {
-      amdgpu::fast_topk_split_kv(params, static_cast<int>(B), topk, L_amdgpu, stream);
-      return false;
+      return amdgpu::fast_topk_split_kv(
+          params, static_cast<int>(B), topk, L_amdgpu, stream, values_ptr,
+          sort_output);
     }
   }
 #endif

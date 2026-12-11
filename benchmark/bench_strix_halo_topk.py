@@ -17,20 +17,20 @@ Correctness matrix (B=1 unless noted):
   * torch.topk reference
   * raw small_k_fb (value-sorted, exact values; int32 output)
   * unsorted small_k_fb selection
-  * legacy 3-stage fast_topk_v3 on the shifted domain
-  * SGLang fast_topk_amdgpu adapter, if importable
-  * row_starts window, L<TopK padding, B>1 and k=2048 fallbacks, HIP graph
+  * 3-stage fast_topk_v3 on the shifted domain
+  * direct fast_topk_v3 fused path for B=2/8/32
+  * row_starts window, L<TopK padding, B=2/8/32 fused rows, B>32/k=2048
+    fallbacks, HIP graph
 
 Perf table:
-  torch.topk, legacy fast_topk_v3, strix_halo BatchedTopk, small_k_fb raw,
-  small_k_fb through the SGLang adapter (when available).
+  torch.topk, legacy fast_topk_v3, strix_halo BatchedTopk, direct fused
+  fast_topk_v3.
 
 Harness tunables (read once per process, hence one subprocess per config):
   FLASH_FLOAT_TOPK_AMDGPU_SPLITS=N       multi-block split count (0 = auto)
   FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST=1  single-CTA histogram
   FLASH_FLOAT_TOPK_BENCH_SMALL_K_FB=1    benchmark-only sweep selector for the
-                                          native small-k path (the library
-                                          selects it automatically by shape)
+                                          native small-k path
   FLASH_FLOAT_TOPK_BENCH_SORTED=1        value-sorted output
   FLASH_FLOAT_TOPK_BENCH_DIST=...        residual | gaussian | logits
 
@@ -75,10 +75,25 @@ from jit_kernel.topk_indexer import (  # noqa: E402
 )
 
 SEED = 42
-DISTRIBUTIONS = ("residual", "gaussian", "logits")
-MATRIX_LENS = (1024, 65536, 184832, 200000)
-MATRIX_KS = (100, 512, 1024)
-MATRIX_DISTS = ("gaussian", "logits", "residual")
+
+# Central test matrix.  Keep shapes here instead of scattering literals through
+# the test bodies; CLI flags below can still narrow or extend any dimension.
+BATCHES = (1, 2, 4, 8, 16, 32)
+SEQ_LENS = (1024, 4096, 16384, 32768, 65536, 98304, 120000, 184832, 200000)
+PERF_SEQ_LENS = (1024, 4096, 16384, 65536, 184832, 200000)
+KS = (100, 512, 1024, 2048)
+DISTS = ("gaussian", "logits", "residual")
+# The legacy int(x) fallback normalizes to [0,255], so values closer than a
+# float32 ULP there can collapse to the same key.  One index per 512 may differ
+# while the selected values still match; direct fused remains at 0.999+.
+LEGACY_MIN_OVERLAP = 0.998
+
+MATRIX_LENS = SEQ_LENS
+MATRIX_KS = KS
+MATRIX_DISTS = DISTS
+
+# Harness sweep: one subprocess per config.  The B=128 row exercises the
+# 3-stage fallback; fused is gated to B<=32.
 HARNESS_CASES = (
     (1, 65536, 512),
     (1, 65536, 1024),
@@ -89,9 +104,30 @@ HARNESS_CASES = (
     (1, 184832, 1024),
     (1, 200000, 512),
     (1, 200000, 1024),
+    (2, 65536, 512),
+    (2, 65536, 1024),
+    (4, 65536, 512),
+    (4, 65536, 1024),
     (8, 65536, 512),
     (8, 65536, 1024),
+    (16, 65536, 512),
+    (16, 65536, 1024),
+    (32, 65536, 512),
+    (32, 65536, 1024),
     (128, 65536, 512),
+)
+
+# Specialized tests, also centralized.
+SHORT_CASE = (1, 1000, 1024)              # L < padded TopK identity/padding
+ROW_STARTS_CASE = (1, 200000, 131072, 512, 12345)
+GRAPH_CASE = (1, 184832, 512)
+BATCHED_CASES = ((1, 65536, 512), (8, 65536, 512))
+
+UNSUPPORTED_SORTED_CASES = (
+    (64, 65536, 512, None),               # B>32: outside fused batch gate
+    (1, 200001, 512, None),               # L>200k: outside fused range
+    (1, 184832, 2048, None),              # k=2048: no native small-k
+    (1, 184832, 512, False),              # diagnostic force-off
 )
 
 
@@ -113,7 +149,7 @@ def make_scores(B: int, L: int, dist: str, device="cuda") -> torch.Tensor:
 
 
 def legacy_domain(score: torch.Tensor) -> torch.Tensor:
-    """Shift-only normalization used by the legacy 3-stage int(x) key."""
+    """Shift-only normalization used by the 3-stage int(x) key."""
     hi = score.max(dim=-1, keepdim=True).values
     return (score - hi + 255.0).clamp_(0.0, 255.0)
 
@@ -130,33 +166,6 @@ def make_lengths(B: int, L: int) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
-# Adapter (optional; SGLang repo)
-# ---------------------------------------------------------------------------
-def load_sglang_adapter():
-    root = os.environ.get(
-        "SGLANG_PYTHON_ROOT",
-        "/home/yiakwy/workspace/Github/sglang-dev/python",
-    )
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    try:
-        from sglang.kernels.ops import fast_topk_amdgpu  # noqa: PLC0415
-
-        return fast_topk_amdgpu
-    except Exception as exc:  # pragma: no cover - optional dependency
-        print(f"[bench] SGLang adapter unavailable: {exc}", flush=True)
-        return None
-
-
-def adapter_topk(adapter, score, k):
-    # The adapter selects the native path automatically for B=1/width<=200k/
-    # k<=1024; unsupported shapes use its explicit 3-stage + torch.sort fallback.
-    return adapter.topk(
-        score, k, sorted=True, indices_type=torch.int64, return_value=True
-    )
-
-
-# ---------------------------------------------------------------------------
 # Correctness helpers
 # ---------------------------------------------------------------------------
 def overlap(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -165,12 +174,17 @@ def overlap(out: torch.Tensor, ref: torch.Tensor) -> float:
     )
 
 
+def case_tag(method, B, L, k, dist):
+    """One consistent config label for correctness and perf output."""
+    return f"{method:<14} B={B:<2} L={L:<7} k={k:<4} {dist}"
+
+
 def check_selection(tag, out, ref_i, min_overlap, extra=""):
     neg = int((out < 0).sum())
     ov = overlap(out, ref_i)
     ok = neg == 0 and ov >= min_overlap
     print(
-        f"{'PASS' if ok else 'FAIL'} {tag:<38} ov={ov:.5f} neg={neg} {extra}",
+        f"{'PASS' if ok else 'FAIL'} {tag} ov={ov:.5f} neg={neg} {extra}",
         flush=True,
     )
     return ok
@@ -183,7 +197,7 @@ def check_sorted(tag, out, vals, ref_v, ref_i, k, min_overlap, extra=""):
     vals_ok = torch.equal(vals[:, :k], ref_v[:, :k])
     ok = neg == 0 and ov >= min_overlap and sorted_ok and vals_ok
     print(
-        f"{'PASS' if ok else 'FAIL'} {tag:<38} ov={ov:.5f} neg={neg} "
+        f"{'PASS' if ok else 'FAIL'} {tag} ov={ov:.5f} neg={neg} "
         f"sorted={sorted_ok} vals={vals_ok} {extra}",
         flush=True,
     )
@@ -200,7 +214,7 @@ def matrix_fb_raw(B, L, k, dist, min_overlap):
     fast_topk_v3(score, lengths, kp, out=out, sorted=True, values=vals)
     torch.cuda.synchronize()
     return check_sorted(
-        f"small_k_fb raw {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
+        case_tag("direct sorted", B, L, k, dist), out, vals, ref_v, ref_i,
         k, min_overlap,
     )
 
@@ -216,7 +230,7 @@ def matrix_fb_unsorted(B, L, k, dist, min_overlap):
     torch.cuda.synchronize()
     vals_ok = torch.equal(vals, torch.gather(score, 1, out.long()))
     ok = check_selection(
-        f"small_k_fb unsorted {dist} B={B} L={L} k={k}", out, ref_i,
+        case_tag("direct unsorted", B, L, k, dist), out, ref_i,
         min_overlap, f"vals={vals_ok}",
     )
     return ok and vals_ok
@@ -237,8 +251,8 @@ def matrix_legacy(B, L, k, dist, min_overlap):
     torch.cuda.synchronize()
     vals_ok = torch.equal(vals, torch.gather(norm, 1, out.long()))
     ok = check_selection(
-        f"legacy3 {dist} B={B} L={L} k={k}", out, ref_i, min_overlap,
-        f"vals={vals_ok}",
+        case_tag("legacy3", B, L, k, dist), out, ref_i,
+        min(min_overlap, LEGACY_MIN_OVERLAP), f"vals={vals_ok}",
     )
     return ok and vals_ok
 
@@ -246,13 +260,7 @@ def matrix_legacy(B, L, k, dist, min_overlap):
 def matrix_sorted_unsupported():
     """sorted=True must raise when the native small-k path cannot run."""
     ok = True
-    cases = [
-        (8, 65536, 512, None),
-        (1, 200001, 512, None),
-        (1, 184832, 2048, None),
-        (1, 184832, 512, False),  # diagnostic force-off on an eligible shape
-    ]
-    for B, L, k, force in cases:
+    for B, L, k, force in UNSUPPORTED_SORTED_CASES:
         score = make_scores(B, L, "gaussian")
         lengths = make_lengths(B, L)
         out = torch.empty((B, k), dtype=torch.int32, device="cuda")
@@ -267,52 +275,41 @@ def matrix_sorted_unsupported():
             case_ok = "native small-k" in msg
             print(
                 f"{'PASS' if case_ok else 'FAIL'} "
-                f"sorted unsupported B={B} L={L} k={k} force={force} "
-                f"raised={type(exc).__name__}",
+                f"{case_tag('negative sorted', B, L, k, 'gaussian')} "
+                f"force={force} raised={type(exc).__name__}",
                 flush=True,
             )
         else:
             case_ok = False
             print(
-                f"FAIL sorted unsupported B={B} L={L} k={k} force={force} "
-                "did not raise",
+                f"FAIL {case_tag('negative sorted', B, L, k, 'gaussian')} "
+                f"force={force} did not raise",
                 flush=True,
             )
         ok &= case_ok
     return ok
 
 
-def matrix_adapter(adapter, B, L, k, dist, min_overlap):
-    if adapter is None:
-        return True
-    score = make_scores(B, L, dist)
-    ref_v, ref_i = score.topk(k, dim=1)
-    vals, out = adapter_topk(adapter, score, k)
-    torch.cuda.synchronize()
-    return check_sorted(
-        f"adapter skfb {dist} B={B} L={L} k={k}", out, vals, ref_v, ref_i,
-        k, min_overlap,
-    )
-
-
 def matrix_row_starts(min_overlap):
-    W, L, k = 200000, 131072, 512
-    score = make_scores(1, W, "gaussian")
-    rs = torch.tensor([12345], dtype=torch.int32, device="cuda")
-    lengths = torch.tensor([L], dtype=torch.int32, device="cuda")
-    out = torch.full((1, k), -1, dtype=torch.int32, device="cuda")
-    vals = torch.empty((1, k), dtype=torch.float32, device="cuda")
+    B, W, L, k, start = ROW_STARTS_CASE
+    score = make_scores(B, W, "gaussian")
+    rs = torch.full((B,), start, dtype=torch.int32, device="cuda")
+    lengths = torch.full((B,), L, dtype=torch.int32, device="cuda")
+    out = torch.full((B, k), -1, dtype=torch.int32, device="cuda")
+    vals = torch.empty((B, k), dtype=torch.float32, device="cuda")
     fast_topk_v3(
         score, lengths, k, row_starts=rs, out=out, sorted=True,
         values=vals,
     )
     torch.cuda.synchronize()
-    ref_v, ref_i = score[0, 12345 : 12345 + L].topk(k)
-    ov = overlap(out, ref_i.unsqueeze(0))
-    ok = ov >= min_overlap and torch.equal(vals[0], ref_v)
+    ref_v, ref_i = score[:, start : start + L].topk(k, dim=1)
+    ov = overlap(out, ref_i)
+    vals_ok = torch.equal(vals, ref_v)
+    ok = ov >= min_overlap and vals_ok
     print(
-        f"{'PASS' if ok else 'FAIL'} {'small_k_fb row_starts':<38} "
-        f"ov={ov:.5f} vals={torch.equal(vals[0], ref_v)}",
+        f"{'PASS' if ok else 'FAIL'} "
+        f"{case_tag('row_starts', B, W, k, 'gaussian')} "
+        f"window={start} ov={ov:.5f} vals={vals_ok}",
         flush=True,
     )
     return ok
@@ -320,13 +317,13 @@ def matrix_row_starts(min_overlap):
 
 def matrix_short(min_overlap):
     """L < padded TopK: identity selection, -1 padding, exact values."""
-    L, kp = 1000, 1024
-    score = make_scores(1, L, "gaussian")
-    lengths = make_lengths(1, L)
+    B, L, kp = SHORT_CASE
+    score = make_scores(B, L, "gaussian")
+    lengths = make_lengths(B, L)
     ok = True
     for sorted_flag in (False, True):
-        out = torch.full((1, kp), -7, dtype=torch.int32, device="cuda")
-        vals = torch.empty((1, kp), dtype=torch.float32, device="cuda")
+        out = torch.full((B, kp), -7, dtype=torch.int32, device="cuda")
+        vals = torch.empty((B, kp), dtype=torch.float32, device="cuda")
         fast_topk_v3(
             score, lengths, kp, out=out, sorted=sorted_flag, values=vals,
         )
@@ -346,19 +343,20 @@ def matrix_short(min_overlap):
         ok &= case_ok
         print(
             f"{'PASS' if case_ok else 'FAIL'} "
-            f"small_k_fb L<TopK sorted={sorted_flag}  neg={neg} "
-            f"vals={vals_ok} pad={pad_ok} order={order_ok}",
+            f"{case_tag('short', B, L, kp, 'gaussian')} "
+            f"sorted={sorted_flag} neg={neg} vals={vals_ok} pad={pad_ok} "
+            f"order={order_ok}",
             flush=True,
         )
     return ok
 
 
 def matrix_graph(min_overlap):
-    L, k = 184832, 512
-    score = make_scores(1, L, "gaussian")
-    lengths = make_lengths(1, L)
-    out = torch.empty((1, k), dtype=torch.int32, device="cuda")
-    vals = torch.empty((1, k), dtype=torch.float32, device="cuda")
+    B, L, k = GRAPH_CASE
+    score = make_scores(B, L, "gaussian")
+    lengths = make_lengths(B, L)
+    out = torch.empty((B, k), dtype=torch.int32, device="cuda")
+    vals = torch.empty((B, k), dtype=torch.float32, device="cuda")
 
     def run():
         fast_topk_v3(score, lengths, k, out=out, sorted=True, values=vals)
@@ -375,15 +373,15 @@ def matrix_graph(min_overlap):
     ov = overlap(out, ref_i)
     ok = ov >= min_overlap and torch.equal(vals, ref_v)
     print(
-        f"{'PASS' if ok else 'FAIL'} {'small_k_fb hip_graph':<38} "
-        f"ov={ov:.5f}",
+        f"{'PASS' if ok else 'FAIL'} "
+        f"{case_tag('hip_graph', B, L, k, 'gaussian')} ov={ov:.5f}",
         flush=True,
     )
     return ok
 
 
 def matrix_batched(B, L, k, dist, min_overlap, batch=4):
-    """Existing strix_halo graph-batched provider (legacy 3-stage domain)."""
+    """Existing strix_halo graph-batched provider (3-stage domain)."""
     raw = make_scores(B, L, dist)
     norm = legacy_domain(raw)
     lengths = make_lengths(B, L)
@@ -396,39 +394,39 @@ def matrix_batched(B, L, k, dist, min_overlap, batch=4):
     ok = neg == 0 and worst >= min_overlap
     print(
         f"{'PASS' if ok else 'FAIL'} "
-        f"{f'BatchedTopk {dist} B={B} L={L} k={k}':<38} "
+        f"{case_tag('batched', B, L, k, dist)} "
         f"ov={worst:.5f} neg={neg} slots={batch}",
         flush=True,
     )
     return ok
 
 
-def run_correctness(min_overlap, adapter) -> bool:
+def run_correctness(min_overlap) -> bool:
     print("\n" + "=" * 96)
     print("Correctness matrix")
     print("=" * 96)
     ok = True
-    for dist in MATRIX_DISTS:
-        for L in MATRIX_LENS:
-            for k in MATRIX_KS:
-                if L < k:
-                    continue
-                ok &= matrix_fb_raw(1, L, k, dist, min_overlap)
-                ok &= matrix_fb_unsorted(1, L, k, dist, min_overlap)
-                ok &= matrix_legacy(1, L, k, dist, min_overlap)
-                ok &= matrix_adapter(adapter, 1, L, k, dist, min_overlap)
+    for B, L, k, dist in itertools.product(
+        BATCHES, MATRIX_LENS, MATRIX_KS, MATRIX_DISTS
+    ):
+        kp = k_pad(k)
+        if kp > L:
+            # L < padded TopK identity/padding is covered by matrix_short.
+            continue
+        # Fused/native path: B<=32, L<=200k, k<=2048 (k=100 pads to 512).
+        # k=2048 is unsorted-only; sorted k=2048 is the unsupported case.
+        if 1 <= B <= 32 and L <= 200000 and k <= 2048 and kp in (512, 1024, 2048):
+            if k <= 1024:
+                ok &= matrix_fb_raw(B, L, k, dist, min_overlap)
+            ok &= matrix_fb_unsorted(B, L, k, dist, min_overlap)
+        # 3-stage fallback covers B>32, L>200k, k=2048, and the native shapes.
+        ok &= matrix_legacy(B, L, k, dist, min_overlap)
 
-    # B>1 and k=2048 exercise the unsorted legacy fallbacks.
-    ok &= matrix_legacy(8, 65536, 512, "gaussian", min_overlap)
-    ok &= matrix_adapter(adapter, 8, 65536, 512, "gaussian", min_overlap)
-    ok &= matrix_legacy(1, 184832, 2048, "logits", min_overlap)
-    ok &= matrix_adapter(adapter, 1, 184832, 2048, "logits", min_overlap)
     ok &= matrix_sorted_unsupported()
-
     ok &= matrix_row_starts(min_overlap)
     ok &= matrix_short(min_overlap)
-    ok &= matrix_batched(1, 65536, 512, "gaussian", min_overlap)
-    ok &= matrix_batched(8, 65536, 512, "gaussian", min_overlap)
+    for B, L, k in BATCHED_CASES:
+        ok &= matrix_batched(B, L, k, "gaussian", min_overlap)
     ok &= matrix_graph(min_overlap)
     print("CORRECTNESS:", "ALL PASS" if ok else "FAILURES", flush=True)
     return ok
@@ -454,7 +452,7 @@ def ms_per_call(fn, iters: int = 30, inner: int = 1, bursts: int = 5) -> float:
     return statistics.median(samples)
 
 
-def bench_one(B, L, k, dist, batch, iters, adapter):
+def bench_one(B, L, k, dist, batch, iters):
     raw = make_scores(B, L, dist)
     norm = legacy_domain(raw)
     lengths = make_lengths(B, L)
@@ -469,41 +467,39 @@ def bench_one(B, L, k, dist, batch, iters, adapter):
     )
     t_sched = ms_per_call(sched.run, iters, inner=batch)
     t_fb = float("nan")
-    if B == 1 and can_use_small_k_fb(raw, kp):
+    if can_use_small_k_fb(raw, kp):
+        # k=2048 fused is unsorted-only (the sorted bitonic needs 2048 threads).
+        fb_sorted = k <= 1024
         t_fb = ms_per_call(
             lambda: fast_topk_v3(
-                raw, lengths, kp, out=out, sorted=True, values=vals
+                raw, lengths, kp, out=out, sorted=fb_sorted,
+                values=vals if fb_sorted else None,
             ),
             iters,
         )
-    t_ad = float("nan")
-    if adapter is not None:
-        t_ad = ms_per_call(lambda: adapter_topk(adapter, raw, k), iters)
     return dict(
-        torch=t_torch, legacy=t_legacy, sched=t_sched, fb=t_fb, adapter=t_ad,
-        gb=B * L * 4 / 1e9,
+        torch=t_torch, legacy=t_legacy, sched=t_sched, fb=t_fb,
     )
 
 
-def run_perf(bs_list, lens, ks, dists, batch, iters, adapter) -> None:
+def run_perf(bs_list, lens, ks, dists, batch, iters) -> None:
     header = (
-        f"{'dist':<9} {'B':>3} {'L':>7} {'k':>5} {'torch':>8} {'3stage':>8} "
-        f"{'strix':>8} {'skfb_raw':>9} {'adapter':>8} {'torch/skfb':>11}"
+        f"{'B':>3} {'L':>7} {'k':>5} {'dist':<9} {'torch':>8} {'3stage':>8} "
+        f"{'strix':>8} {'skfb_raw':>9} {'torch/skfb':>11}"
     )
     print("\n" + "=" * len(header))
-    print("Per-call GPU time (ms, event burst); strix_halo divides a batch replay")
+    print("Per-call GPU time (ms, event burst); configs in bench_topk order")
     print(header)
     print("-" * len(header))
-    for dist, B, L, k in itertools.product(dists, bs_list, lens, ks):
+    for B, L, k, dist in itertools.product(bs_list, lens, ks, dists):
         if L < k:
             continue
-        r = bench_one(B, L, k, dist, batch, iters, adapter)
-        gb = r["gb"]
+        r = bench_one(B, L, k, dist, batch, iters)
         fb_spd = "n/a" if r["fb"] != r["fb"] else f"{r['torch'] / r['fb']:.2f}x"
         print(
-            f"{dist:<9} {B:>3} {L:>7} {k:>5} {r['torch']:>8.4f} "
+            f"{B:>3} {L:>7} {k:>5} {dist:<9} {r['torch']:>8.4f} "
             f"{r['legacy']:>8.4f} {r['sched']:>8.4f} {r['fb']:>8.4f} "
-            f"{r['adapter']:>8.4f} {fb_spd:>9}",
+            f"{fb_spd:>9}",
             flush=True,
         )
     print("=" * len(header))
@@ -520,8 +516,8 @@ def harness_worker() -> int:
     for B, L, k in HARNESS_CASES:
         raw = make_scores(B, L, dist)
         if sorted_out and not can_use_small_k_fb(raw, k):
-            # Sorted output is only supported by the native B=1/L<=200k/k512/1024
-            # path; the legacy 3-stage path has no sorted output.
+            # Sorted output is supported by the native B<=32/L<=200k/k512/1024
+            # path; the 3-stage path has no sorted output.
             continue
         norm = legacy_domain(raw)
         lengths = make_lengths(B, L)
@@ -583,7 +579,7 @@ def harness_worker() -> int:
 
 def run_worker(env_overrides: dict) -> list[dict]:
     env = dict(os.environ)
-    env["PATH"] = "/home/yiakwy/venvs/sglang-yue2/bin:" + env["PATH"]
+    env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env["PATH"]
     for key in (
         "FLASH_FLOAT_TOPK_AMDGPU_SPLITS",
         "FLASH_FLOAT_TOPK_AMDGPU_SINGLE_HIST",
@@ -616,7 +612,7 @@ def run_harness(args) -> int:
         args.splits.split(","), args.hist.split(","), args.sorted.split(",")
     ):
         if sorted_ != "0":
-            # The legacy 3-stage path has no sorted output in the library.
+            # The 3-stage path has no sorted output in the library.
             continue
         configs.append(
             {
@@ -642,7 +638,7 @@ def run_harness(args) -> int:
                 "_label": f"small_k_fb=1   sort={sorted_}",
             }
         )
-    # Baseline = legacy 3-stage with default splits/hist.
+    # Baseline = 3-stage with default splits/hist.
     baseline = {}
     for sorted_ in args.sorted.split(","):
         baseline_env = {
@@ -667,7 +663,7 @@ def run_harness(args) -> int:
 
     print("\n" + "=" * 112)
     print(f"Best AMDGPU config per case (ms, verified); dist={harness_dist}; "
-          "baseline = legacy 3-stage")
+          "baseline = 3-stage")
     print(f"{'B':>4} {'L':>8} {'k':>5} {'sort':>4} {'best config':<30} "
           f"{'ms':>9} {'baseline':>9} {'vs base':>8} {'ok':>4}")
     print("-" * 112)
@@ -713,9 +709,9 @@ def main() -> int:
     ap.add_argument("--matrix-lens", default=",".join(map(str, MATRIX_LENS)))
     ap.add_argument("--matrix-ks", default=",".join(map(str, MATRIX_KS)))
     ap.add_argument("--matrix-dists", default=",".join(MATRIX_DISTS))
-    ap.add_argument("--bs", default="1,8")
-    ap.add_argument("--seq-lens", default="65536,184832")
-    ap.add_argument("--ks", default="512,1024")
+    ap.add_argument("--bs", default=",".join(map(str, BATCHES)))
+    ap.add_argument("--seq-lens", default=",".join(map(str, PERF_SEQ_LENS)))
+    ap.add_argument("--ks", default=",".join(map(str, KS)))
     ap.add_argument("--dist", default="gaussian,logits")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--iters", type=int, default=30)
@@ -741,16 +737,15 @@ def main() -> int:
         f"device={torch.cuda.get_device_name(0)} "
         f"small_k_fb=auto"
     )
-    adapter = load_sglang_adapter()
     ok = True
     if not args.bench_only:
-        ok = run_correctness(args.min_overlap, adapter)
+        ok = run_correctness(args.min_overlap)
     if not args.correctness_only:
         bs_list = [int(x) for x in args.bs.split(",") if x]
         lens = [int(x) for x in args.seq_lens.split(",") if x]
         ks = [int(x) for x in args.ks.split(",") if x]
         dists = [x for x in args.dist.split(",") if x]
-        run_perf(bs_list, lens, ks, dists, args.batch, args.iters, adapter)
+        run_perf(bs_list, lens, ks, dists, args.batch, args.iters)
     return 0 if ok else 1
 
 

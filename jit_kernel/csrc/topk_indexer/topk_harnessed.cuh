@@ -114,7 +114,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
   parallel_reduce_histogram(s_histogram/*src and dest*/, g_scratch/*dest*/, tx, is_split_mode, num_splits, split_idx, BLOCK_SIZE);
 
   // stage 3 : global prefix sum to cover the most likely topK (upper bound) in each block
-  const auto run_cumsum = [&] { radix_prefix_sum<2>(s_histogram_buf, tx); };
+  const auto run_cumsum = [&] { topk_common::radix_prefix_sum<2>(s_histogram_buf, tx); };
   run_cumsum();
 
   if (tx < RADIX) {

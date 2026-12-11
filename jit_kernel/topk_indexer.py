@@ -37,17 +37,28 @@ USE_TVM_FFI = os.environ.get("FLASH_FLOAT_TOPK_USE_TVM_FFI", "1") == "1"
 _SOURCE = str(KERNEL_PATH / "csrc" / "topk_indexer/topk_indexer_radix.cu")
 
 
-def can_use_small_k_fb(score: torch.Tensor, topk: int) -> bool:
-    """Automatic shape gate for the native B=1 small-k path.
+# Keep in sync with kSmallKMaxB in topk_indexer_radix.cu and
+# _MAX_FUSED_BATCH in the SGLang fast_topk_amdgpu adapter.  The fused
+# one-CTA-per-row kernel is AMD-only; CUDA keeps the B=1 native path.
+_MAX_FUSED_BATCH = 32 if _IS_HIP else 1
 
-    The path is selected automatically for B=1, 0 < L <= 200000 and topk in
-    {512, 1024}; no user flag is required.
+
+def can_use_small_k_fb(score: torch.Tensor, topk: int) -> bool:
+    """Automatic shape gate for the native fused small-k path.
+
+    The path is selected automatically for B <= _MAX_FUSED_BATCH (1 on CUDA,
+    32 on ROCm), 0 < L <= 200000 and topk in {512, 1024} (plus k=2048 on
+    ROCm); one fused CTA per row on ROCm.  k=2048 is unsorted only (the bitonic
+    block would need 2048 threads).  No user flag is required.
     """
     return (
         score.dim() == 2
-        and score.size(0) == 1
+        and 1 <= score.size(0) <= _MAX_FUSED_BATCH
         and 0 < score.size(1) <= 200000
-        and int(topk) in (512, 1024)
+        and (
+            int(topk) in (512, 1024)
+            or (_IS_HIP and int(topk) == 2048)
+        )
     )
 
 
@@ -280,12 +291,13 @@ def fast_topk_v3(
     """
     Get the topk indices of the score tensor.
 
-    The legacy 3-stage path expects the DeepSeek V3.2 shifted domain
+    The 3-stage path expects the DeepSeek V3.2 shifted domain
     ``[0, 255]`` (the SGLang adapter applies ``x - max + 255``), because it maps
-    ``int(x)`` onto an 8-bit radix key.  The native small-k path (B=1,
-    0 < L <= 200000, topk in {512,1024}) is selected automatically and uses the
-    raw monotonic float key, so it accepts arbitrary float32 scores with no
-    normalization.
+    ``int(x)`` onto an 8-bit radix key.  The native small-k path
+    (B <= _MAX_FUSED_BATCH, 0 < L <= 200000, topk in {512,1024}) is selected
+    automatically and uses the raw monotonic float key, so it accepts arbitrary
+    float32 scores with no normalization.  B=1 is supported on CUDA and ROCm;
+    B>1 uses the fused ROCm kernel only.
 
     Args:
         score: (B, L) score tensor (float32). ``stride(1)`` must be 1.
@@ -298,8 +310,9 @@ def fast_topk_v3(
             make the call capturable by a CUDA/HIP graph: the default path
             allocates a fresh tensor on every call.
         sorted: return indices ordered by value descending. This is supported
-            only by the native small-k path (B=1, 0 < L <= 200000, topk in
-            {512, 1024}); otherwise a RuntimeError is raised. The native path
+            only by the native small-k path (B <= _MAX_FUSED_BATCH,
+            0 < L <= 200000, topk=512/1024; k=2048 is unsorted only); otherwise
+            a RuntimeError is raised. The native path
             uses the in-kernel bitonic sort; the library never hides a slow
             Python torch.sort fallback.
         values: optional (B, topk) float32 destination. On the native path the
@@ -382,7 +395,8 @@ def fast_topk_v3(
         raise RuntimeError(
             "fast_topk_v3(sorted=True) requires the native small-k path: "
             f"B={score.size(0)}, L={score.size(1)}, topk={topk} is unsupported "
-            "(requires B=1, L<=200000, topk in {512,1024}) or small_k_fb was "
+            f"(requires 1<=B<={_MAX_FUSED_BATCH}, L<=200000, "
+            "topk in {512,1024}) or small_k_fb was "
             "disabled. Use sorted=False, or the SGLang adapter's explicit "
             "compatibility fallback."
         )
