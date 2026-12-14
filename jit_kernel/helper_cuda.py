@@ -30,7 +30,7 @@ except:
 CUDA_VERSION_PAT = r"CUDA version: (\S+)"
 CUDA_SDK_ROOT = CUDA_HOME  # "/usr/local/cuda"
 # currently only support MI30X (MI308X, MI300XA) datacenter intelligent computing accelerator
-ALLOWED_NVGPU_ARCHS = ["sm75", "sm_80", "sm_90", "sm_100"]
+ALLOWED_NVGPU_ARCHS = ["sm75", "sm_80", "sm_90", "sm_100", "sm_120", "sm_121"]
 
 
 def is_cuda(cuda_sdk_root=None) -> bool:
@@ -102,6 +102,8 @@ nvcc_flags = [
     "-gencode=arch=compute_89,code=sm_89",
     "-gencode=arch=compute_90,code=sm_90",
     "-gencode=arch=compute_90,code=sm_100",
+    "-gencode=arch=compute_120,code=sm_120",
+    "-gencode=arch=compute_121,code=sm_121",
     "-std=c++17",
     "-use_fast_math",
     "-Xcompiler=-Wconversion",

@@ -354,7 +354,7 @@ __device__ __forceinline__ void topk_small_k_fb_body(
   // [3] Coarse key + histogram.
   //     Default: 12-bit integer key `ordered_float(v) >> 20` (sign + 8
   //     exponent + 3 mantissa bits), 4096 LDS bins, 3 residual rounds.
-  //     Alternative measured: 8-bit fp16 top byte (topk_common::coarse_key),
+  //     Alternative measured: 8-bit fp16 top byte (topk_common::legacy_non_monotonic::coarse_key_fp16_8),
   //     256 bins, 4 residual rounds.  The 8-bit mapping is cheaper per
   //     element but leaves a much wider boundary bucket; on the measured
   //     matrix it lost 5-30% for k=512/1024 and was neutral for k=2048.

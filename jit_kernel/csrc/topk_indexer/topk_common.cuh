@@ -72,8 +72,10 @@ __device__ __forceinline__ T shfl_down(T v, int delta) {
 }
 
 // ---------------------------------------------------------------------------
-// Raw monotonic float keys.  No row max / sub / clamp is needed.
+// Canonical monotonic mappings (exact, order-preserving).
 // ---------------------------------------------------------------------------
+namespace monotonic {
+
 __device__ __forceinline__ uint32_t ordered_float(float x) {
   const uint32_t bits = __float_as_uint(x);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
@@ -84,60 +86,59 @@ __device__ __forceinline__ float unordered_float(uint32_t ord) {
   return __uint_as_float(bits);
 }
 
-// dsv4-style coarse key: top 8 bits of the ordered fp16 key
-// (sign + 5 exponent + 2 mantissa bits, four bins per octave).  This is the
-// same coarse mapping as the DeepSeek-V4 AOT kernel.  Refinement then covers
-// the remaining four float32 key bytes (kRefineRounds=4, kRefineShift=24).
-__device__ __forceinline__ uint32_t coarse_key_fp16(float x) {
-  const __half h = __float2half_rn(x);
+// Legacy int(x) residual bin.  This is NOT the 32-bit ordered_float mapping:
+// it keeps the integer part only and is used by the shifted-domain 3-stage
+// refinement.  Kept here because its bin order is monotonic in the legacy
+// residual domain.
+__device__ __forceinline__ uint8_t convert_to_monotonic_8bit(float x) {
+  return static_cast<uint8_t>(__float2int_rd(x));
+}
+
+__device__ __forceinline__ uint16_t ordered_half(__half h) {
   const uint16_t bits = __half_as_ushort(h);
-  const uint16_t ord =
-      (bits & 0x8000u) ? (uint16_t)~bits : (uint16_t)(bits | 0x8000u);
-  return static_cast<uint32_t>(ord >> 8);
+  return (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
+                          : static_cast<uint16_t>(bits | 0x8000u);
 }
 
-// Alternate coarse key: ordered float32 top byte (sign + 7 exponent bits,
-// factor-of-4 bins).  Correct but produces much larger raw-logit boundary
-// buckets; refinement covers the remaining three float32 key bytes
-// (kRefineRounds=3, kRefineShift=16).
-__device__ __forceinline__ uint32_t coarse_key_float32(float x) {
-  return ordered_float(x) >> 24;
+}  // namespace monotonic
+
+// ---------------------------------------------------------------------------
+// Legacy / coarse mappings.  These intentionally approximate the exact key
+// or assume the shifted [0, 255] residual domain; do not mix them with
+// monotonic::ordered_float.
+// ---------------------------------------------------------------------------
+namespace legacy_non_monotonic {
+
+// 12-bit fp16 coarse key used by the sampled multi-cluster path.
+__device__ __forceinline__ uint32_t coarse_key_fp16_12(float x) {
+  return static_cast<uint32_t>(monotonic::ordered_half(__float2half_rn(x)) >> 4);
 }
 
-// Coarse-key selection shared by both small-k paths.  Default: ordered fp16
-// top byte (dsv4 mapping), then 4 float32 residual bytes.  Compile with
-// TOPK_COMMON_COARSE_FP16=0 for the literal float32 top byte + 3 bytes.
+// dsv4-style coarse key: top 8 bits of the ordered fp16 key.
+__device__ __forceinline__ uint32_t coarse_key_fp16_8(float x) {
+  return static_cast<uint32_t>(monotonic::ordered_half(__float2half_rn(x)) >> 8);
+}
+
+// Ordered float32 top byte (3 residual bytes).
+__device__ __forceinline__ uint32_t coarse_key_fp32(float x) {
+  return monotonic::ordered_float(x) >> 24;
+}
+
 #ifndef TOPK_COMMON_COARSE_FP16
 #define TOPK_COMMON_COARSE_FP16 1
 #endif
 
-// Derived from the coarse-key choice: fp16 coarse -> 4 float32 residual
-// bytes starting at bit 24; float32 coarse -> 3 residual bytes from bit 16.
 constexpr int kRefineRounds = TOPK_COMMON_COARSE_FP16 ? 4 : 3;
 constexpr int kRefineShift = TOPK_COMMON_COARSE_FP16 ? 24 : 16;
 
-__device__ __forceinline__ uint32_t coarse_key(float x) {
+// Compile-time selector for the legacy small-k coarse key.  This is a macro,
+// not a third mapping function, so there is no coarse_key wrapper.
 #if TOPK_COMMON_COARSE_FP16
-  return coarse_key_fp16(x);
+#define TOPK_COARSE_KEY(x) topk_common::legacy_non_monotonic::coarse_key_fp16_8(x)
 #else
-  return coarse_key_float32(x);
+#define TOPK_COARSE_KEY(x) topk_common::legacy_non_monotonic::coarse_key_fp32(x)
 #endif
-}
 
-// ---------------------------------------------------------------------------
-// Legacy monolithic residual-domain radix key (3-stage / harnessed paths).
-//
-// The hand-written canonical functions are convert_to_monotonic_8bit /
-// convert_to_uint8.  The monolithic int(x) mapping preserves the fractional
-// part inside the 8-bit bin and is what keeps the 3-stage refinement at the
-// expected 3-round depth; the half-bit branch below is a legacy compatibility
-// mapping only.
-//
-// USE_MONOLIC_RADIX defaults to 1 so a TU that forgets to define it cannot
-// silently fall into the half-bit branch.  An explicit opt-out is still
-// possible with -DUSE_MONOLIC_RADIX=0 -DTOPK_ALLOW_HALF_RADIX_KEY=1; the
-// second macro makes the intent explicit.
-// ---------------------------------------------------------------------------
 #ifndef USE_MONOLIC_RADIX
 #define USE_MONOLIC_RADIX 1
 #endif
@@ -146,22 +147,23 @@ __device__ __forceinline__ uint32_t coarse_key(float x) {
 #error "topk_common: monolithic int(x) radix key required; define TOPK_ALLOW_HALF_RADIX_KEY to opt into the legacy half-bit mapping"
 #endif
 
-__device__ __forceinline__ uint8_t convert_to_monotonic_8bit(float x) {
-  int bin = __float2int_rd(x);
-  return static_cast<uint8_t>(bin);
-}
-
 __device__ __forceinline__ uint8_t convert_to_uint8(float x) {
 #if USE_MONOLIC_RADIX
-  return convert_to_monotonic_8bit(x);
+  return monotonic::convert_to_monotonic_8bit(x);
 #else
-  const __half h = __float2half_rn(x);
-  const uint16_t bits = __half_as_ushort(h);
-  const uint16_t key =
-      (bits & 0x8000u) ? (uint16_t)~bits : (uint16_t)(bits | 0x8000u);
-  return static_cast<uint8_t>(key >> 8);
+  return static_cast<uint8_t>(monotonic::ordered_half(__float2half_rn(x)) >> 8);
 #endif
 }
+
+}  // namespace legacy_non_monotonic
+
+// Backward-compatible unqualified names used by existing kernels.
+using monotonic::convert_to_monotonic_8bit;
+using monotonic::ordered_float;
+using monotonic::unordered_float;
+using legacy_non_monotonic::convert_to_uint8;
+using legacy_non_monotonic::kRefineRounds;
+using legacy_non_monotonic::kRefineShift;
 
 // ---------------------------------------------------------------------------
 // 256-bin histogram / suffix scan primitives.
@@ -314,5 +316,58 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* __restrict__ s_vals) 
   if (tx < N) s_vals[tx] = v;
   __syncthreads();
 }
+
+
+// ---------------------------------------------------------------------------
+// Global-slab / arrival-word helpers for the histogram/radix path.
+//
+// The slab is a plain global candidate array.  Each CTA owns a fixed
+// partition and publishes its count through one packed 64-bit atomic:
+//   high 32 bits: number of CTAs that already arrived
+//   low  32 bits: number of candidates those CTAs wrote
+// The CTA that observes arrival_rank(old) == num_ctas - 1 is the merge CTA.
+// No cluster, NoC, cooperative launch, or global barrier is involved.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint64_t arrival_word(int count) {
+  return (static_cast<uint64_t>(1) << 32) |
+         static_cast<uint32_t>(count);
+}
+
+__device__ __forceinline__ int arrival_rank(uint64_t old) {
+  return static_cast<int>(old >> 32);
+}
+
+__device__ __forceinline__ int arrival_prev_count(uint64_t old) {
+  return static_cast<int>(old & 0xffffffffu);
+}
+
+// Conservative two-rung bracket around the sampled crossing bin.
+__device__ __forceinline__ int hist_lower_bin(int bin) {
+  return bin > 0 ? bin - 1 : 0;
+}
+
+__device__ __forceinline__ int hist_upper_bin(int bin) {
+  return bin < kRadix - 1 ? bin + 1 : kRadix - 1;
+}
+
+// Warp-aggregated append into a per-CTA slab partition.  CUDA-only: the hist
+// production path is sm90; the HIP builds keep their existing paths.
+#if !defined(__HIP_PLATFORM_AMD__)
+template <typename T>
+__device__ __forceinline__ void coll_scan_append(
+    int* cursor, T* slab, int cap, int lane, bool pred, T value) {
+  const unsigned mask = __ballot_sync(kFullMask, pred);
+  const int leader = __ffs(mask) - 1;
+  int base = 0;
+  if (mask != 0 && lane == leader) {
+    base = atomicAdd(cursor, __popc(mask));
+  }
+  base = __shfl_sync(kFullMask, base, mask == 0 ? 0 : leader);
+  if (pred && mask != 0) {
+    const int pos = base + __popc(mask & ((1u << lane) - 1u));
+    if (pos < cap) slab[pos] = value;
+  }
+}
+#endif
 
 }  // namespace topk_common

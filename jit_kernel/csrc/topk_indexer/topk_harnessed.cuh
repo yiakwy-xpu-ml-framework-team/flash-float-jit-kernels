@@ -144,20 +144,20 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
       // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
-  
+
       const auto& _idx = idx - start_offset;
       int bin;
-  
+
       if (_idx < MAX_BIN_CACHE) {
         bin = bin_cache[_idx];
       } else {
         bin = topk_common::convert_to_uint8(input[idx + row_start]);
       }
-  
+
       if (bin > threshold_bin) {
         int local_pos = atomicAdd(&s_write_ptr, 1);
         int global_pos = s_block_offset + local_pos;
-  
+
         if (global_pos < topk) {
           index[global_pos] = idx;
         }
@@ -175,10 +175,10 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
       // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
-  
+
       const auto& _idx = idx - start_offset;
       int bin;
-      
+
       if (_idx < MAX_BIN_CACHE) {
         bin = bin_cache[_idx];
 
@@ -187,7 +187,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
         if (bin > threshold_bin) {
           int local_pos = atomicAdd(&s_write_ptr, 1);
           int global_pos = s_block_offset + local_pos;
-          
+
           if (global_pos < topk) {
             index[global_pos] = idx;
           }
@@ -212,7 +212,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
         if (bin > threshold_bin) {
           int local_pos = atomicAdd(&s_write_ptr, 1);
           int global_pos = s_block_offset + local_pos;
-    
+
           if (global_pos < topk) {
             index[global_pos] = idx;
           }
@@ -230,7 +230,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
           }
         }
       }
-    }    
+    }
     __syncthreads();
 
     // if (tx == 0) {
@@ -278,7 +278,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
       if (tx == 0) {
         s_block_count = 0;
         s_write_ptr = 0;
-    
+
         s_last_block_write_offset = 0;
       }
       __syncthreads();
@@ -293,7 +293,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
           if (bin > next_threshold_bin) {
             int local_pos = atomicAdd(&s_write_ptr, 1);
             int global_pos = s_block_offset + local_pos;
-  
+
             if (global_pos < global_remainder) {
               index[global_pos] = s_idx_cur[0][idx];
             }
@@ -302,7 +302,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
       } else {
         if (tx < RADIX + 1) {
           s_histogram[tx] = 0;
-        }     
+        }
         if (tx == 0) {
           s_num_input[0] = 0;
         }
@@ -348,7 +348,7 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
 #else
       auto grid = cooperative_groups::this_grid();
       grid.sync();
-#endif  
+#endif
 
     } while (++round < 4 && global_remainder > num_splits); // end of do-while loop for global radix refinement
 
@@ -417,24 +417,24 @@ __device__ void fast_topk_split_kv_cuda_tl_harnessed(
         }
         __syncthreads();
       } // end of split_idx == 0
-      
+
       cluster.sync();
 #else
       auto grid = cooperative_groups::this_grid();
       grid.sync();
       // NOTE (yiakwy) : we will support it soon, but definitely sycn via L2 cache will increase latency
-#endif      
+#endif
     }
   } // end of global_remainder > 0 case
 }
 
 // ---------------------------------------------------------------------------
 // Short-sequence specialization for small k (512/1024): a SINGLE CTA per row
-// (`is_split_mode=false`, no NoC cluster split). 
-// 
-// Proved by DeepSelect, also see our profiling results in benchmark, for small L 
-// the cluster split (up to 8 CTAs + several cluster barriers) is pure overhead; 
-// one block is faster and equally exact. Long sequences keep the original 
+// (`is_split_mode=false`, no NoC cluster split).
+//
+// Proved by DeepSelect, also see our profiling results in benchmark, for small L
+// the cluster split (up to 8 CTAs + several cluster barriers) is pure overhead;
+// one block is faster and equally exact. Long sequences keep the original
 // `topk_kernel`.
 // ---------------------------------------------------------------------------
 template <int TopK>
@@ -454,4 +454,27 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // topk (harnessed)
     return fast_topk_split_kv_cuda_tl_harnessed<TopK>(
         score, indice, row_start, length, TopK, g_scratch, use_split_kv);
   }
+}
+
+template <int TopK>
+__global__ __launch_bounds__(kThreadsPerBlock) void topk_kernel_harnessed_v2(
+    const FastTopKParams params, int* g_scratch, bool use_split_kv) {
+  const auto& [input, row_starts, indices, lengths, input_stride] = params;
+
+  const auto bid = static_cast<uint64_t>(blockIdx.x);
+  const auto row_start = row_starts == nullptr ? 0 : row_starts[bid];
+  const auto length = lengths[bid];
+  const auto indice = indices + bid * TopK;
+  const auto score = input + bid * input_stride;
+
+  if (length <= TopK) {
+    return naive_topk_cuda(score, indice, length, TopK);
+  }
+
+  const int num_splits = gridDim.y;
+  int* row_scratch =
+      g_scratch + bid * static_cast<uint64_t>(topk_split_kv_v2::row_scratch_ints(num_splits));
+  (void)use_split_kv;
+  return topk_split_kv_v2::fast_topk_hist_phase<TopK, true>(
+      score, indice, row_start, length, TopK, row_scratch);
 }
