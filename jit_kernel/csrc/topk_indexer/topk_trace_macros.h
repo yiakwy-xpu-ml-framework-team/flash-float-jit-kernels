@@ -36,6 +36,15 @@
 
 #define TOPK_TRACE_ENABLED 1
 
+// Unified timestamp primitive for diagnostics that need a raw clock inside a
+// custom trace block.  Nanoseconds, matching globaltimer-based stage profiles.
+__device__ __forceinline__ unsigned long long topk_trace_now_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+#define TOPK_TRACE_NOW() topk_trace_now_ns()
+
 // Local variables are named exactly <stage>_start / <stage>_end.
 #define TOPK_TRACE_DECL(stage) \
   unsigned long long stage##_start = 0, stage##_end = 0
@@ -106,6 +115,7 @@
 #else  // TOPK_TRACE
 
 #define TOPK_TRACE_ENABLED 0
+#define TOPK_TRACE_NOW() 0
 #define TOPK_TRACE_DECL(stage)
 #define TOPK_TRACE_BEGIN(stage)
 #define TOPK_TRACE_END(stage)

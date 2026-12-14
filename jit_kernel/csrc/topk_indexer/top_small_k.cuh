@@ -162,10 +162,10 @@ void topk_kernel_small_k(
       const float4 v = b4[i];
       const int p = i << 2;
 
-      const uint8_t k0 = topk_common::coarse_key(v.x);
-      const uint8_t k1 = topk_common::coarse_key(v.y);
-      const uint8_t k2 = topk_common::coarse_key(v.z);
-      const uint8_t k3 = topk_common::coarse_key(v.w);
+      const uint8_t k0 = TOPK_COARSE_KEY(v.x);
+      const uint8_t k1 = TOPK_COARSE_KEY(v.y);
+      const uint8_t k2 = TOPK_COARSE_KEY(v.z);
+      const uint8_t k3 = TOPK_COARSE_KEY(v.w);
 
       *reinterpret_cast<uint32_t*>(&s_bin[p]) =
           (uint32_t)k0 | ((uint32_t)k1 << 8) | ((uint32_t)k2 << 16) | ((uint32_t)k3 << 24);
@@ -177,7 +177,7 @@ void topk_kernel_small_k(
     }
   }
   for (int idx = vec_end + tx; idx < length; idx += BLOCK_SIZE) {
-    const auto bin = topk_common::coarse_key(base[idx]);
+    const auto bin = TOPK_COARSE_KEY(base[idx]);
     s_bin[idx] = bin;
     topk_common::hist_inc(&s_hist[0][bin]);
   }

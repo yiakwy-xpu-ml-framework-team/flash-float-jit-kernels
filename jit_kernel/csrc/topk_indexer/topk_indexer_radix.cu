@@ -19,6 +19,8 @@
 // TODO (yiakwy) : using sglang headers to support ROCm data types
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #if defined(__HIP_PLATFORM_AMD__)
@@ -31,10 +33,11 @@
 
 #endif // defined(__HIP_PLATFORM_AMD__)
 
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 
-// The legacy ~2 stage/harnessed paths use the monolithic int(x) residual key.
+// The classic/harnessed paths use the monolithic int(x) residual key.
 #define USE_MONOLIC_RADIX 1
 
 // Portable CUDA+HIP helpers shared by all topk paths (monotonic keys, legacy
@@ -72,6 +75,8 @@
 #endif
 
 namespace cg = cooperative_groups;
+
+#include "topk_trace_macros.h"
 
 // Cluster DSMEM / cooperative launch do not exist on gfx1151
 #if defined(__HIP_PLATFORM_AMD__)
@@ -117,6 +122,57 @@ static inline int device_sm_count() {
     return value;
   }();
   return count;
+}
+
+// Hopper can opt into 16-CTA clusters; GB10 (sm121) is limited to 8.
+static inline int device_max_cluster_dim() {
+  static const int value = [] {
+    int device = 0;
+    cudaDeviceProp prop{};
+    ::cudaGetDevice(&device);
+    if (::cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+      return 8;
+    }
+    return prop.major >= 12 ? 8 : 16;
+  }();
+  return value;
+}
+
+// v2 split geometry: one 8-CTA cluster per group of 8 SMs, so the launch uses
+// as many SMs as possible while every cluster stays on the portable NoC size.
+//   GB10 48 SM -> 6 clusters x 8 = 48 blocks
+//   H100 114 SM -> 14 clusters x 8 = 112 blocks (2 idle)
+//   H800 132 SM -> 16 clusters x 8 = 128 blocks (4 idle)
+constexpr int kTopkClusterSize = 8;
+
+static inline int topk_v2_active_blocks() {
+  const int sm = device_sm_count();
+  int active = (sm / kTopkClusterSize) * kTopkClusterSize;
+  // Optional occupancy/geometry probe: keep whole 8-CTA clusters.
+  const char* env = std::getenv("FLASH_FLOAT_TOPK_V2_BLOCKS");
+  if (env != nullptr) {
+    const int request = std::atoi(env);
+    if (request >= 2 * kTopkClusterSize) {
+      active = (MIN(request, active) / kTopkClusterSize) * kTopkClusterSize;
+    }
+  }
+  return active;
+}
+
+static inline void topk_v2_report_geometry_once() {
+  static const bool reported = [] {
+    const char* env = std::getenv("FLASH_FLOAT_TOPK_GEOMETRY");
+    if (env == nullptr || std::atoi(env) == 0) {
+      return true;
+    }
+    const int sm = device_sm_count();
+    const int active = topk_v2_active_blocks();
+    std::printf(
+        "[topk][v2] SM=%d cluster_size=%d clusters=%d active_blocks=%d idle_sm=%d\n",
+        sm, kTopkClusterSize, active / kTopkClusterSize, active, sm - active);
+    return true;
+  }();
+  (void)reported;
 }
 
 #ifndef TOPK_HARNESSED_MAX_SPLIT
@@ -195,7 +251,7 @@ atomicUpdateMaxIndex(int* index_ptr, const Tval* input_ptr, Tval* new_val_ptr, i
 
   *new_idx_ptr = old_idx;
   *new_val_ptr = input_ptr[old_idx + row_start];
-  
+
 }
 
 struct FastTopKParams {
@@ -265,39 +321,60 @@ __device__ char* manual_itoa(int num, char* str) {
   return str;
 }
 
-__device__ __forceinline__ void parallel_reduce_histogram(int* s_histogram /*src and dest*/, int* g_scratch/*dest*/, const int& tx, const bool& is_split_mode, const int& num_splits, const int& split_idx, const int& BLOCK_SIZE) {
+template <bool AllGather = false>
+__device__ __forceinline__ void parallel_reduce_histogram(
+    int* s_histogram /*src and dest*/, int* g_scratch/*dest*/,
+    const int& tx, const bool& is_split_mode, const int& num_splits,
+    const int& split_idx, const int& BLOCK_SIZE, int* s_out = nullptr) {
 #if __CUDA_ARCH__ >= 900 && ENABLE_HOPPER
   auto cluster = cooperative_groups::this_cluster();
-  // NOTE (yiakwy) : enable dshmem for faster decoding
   if (is_split_mode && num_splits > 1) {
-    cluster.sync();
-
-    if (split_idx == 0) {
+    if constexpr (AllGather) {
+      // One cluster barrier: every CTA performs the DSMEM all-gather locally.
+      // This is the policy used by the head-cluster refine; it removes the
+      // rank0 serial sum and the two extra broadcast barriers.
+      cluster.sync();
+      int* dst = s_out != nullptr ? s_out : s_histogram;
       for (int bin = tx; bin < RADIX; bin += BLOCK_SIZE) {
-        int total = s_histogram[bin];
+        int total = 0;
+#pragma unroll
+        for (int r = 0; r < num_splits; ++r) {
+          int* peer = cluster.map_shared_rank<int>(&s_histogram[0], r);
+          total += peer[bin];
+        }
+        dst[bin] = total;
+      }
+      __syncthreads();
+    } else {
+      // Original rank0 reduce + broadcast path (kept for A/B probing).
+      cluster.sync();
+
+      if (split_idx == 0) {
+        for (int bin = tx; bin < RADIX; bin += BLOCK_SIZE) {
+          int total = s_histogram[bin];
 
 #pragma unroll
-        for (int r = 1; r < num_splits; ++r) {  // accumulate histogram from other blocks
-          int* other_hist = cluster.map_shared_rank<int>(&s_histogram[0], r);
-          total += other_hist[bin];
+          for (int r = 1; r < num_splits; ++r) {
+            int* other_hist = cluster.map_shared_rank<int>(&s_histogram[0], r);
+            total += other_hist[bin];
+          }
+
+          s_histogram[bin] = total;
         }
-
-        s_histogram[bin] = total;
       }
-    }
-    cluster.sync();
+      cluster.sync();
 
-    if (split_idx != 0) {
-      // broadcast
-      for (int bin = tx; bin < RADIX; bin += BLOCK_SIZE) {
-        int* dist_hist = cluster.map_shared_rank<int>(&s_histogram[0], 0);
-        s_histogram[bin] = dist_hist[bin];
+      if (split_idx != 0) {
+        for (int bin = tx; bin < RADIX; bin += BLOCK_SIZE) {
+          int* dist_hist = cluster.map_shared_rank<int>(&s_histogram[0], 0);
+          s_histogram[bin] = dist_hist[bin];
+        }
       }
+      cluster.sync();
     }
-    cluster.sync();
   }
 #else
-  // NOTE(yiakwy) : rollback to the old way via L2 cache
+  // L2 fallback: requires cooperative launch / grid.sync.
   if (is_split_mode && num_splits > 1) {
     for (int bin = tx; bin < RADIX; bin += BLOCK_SIZE) {
       ::atomicAdd(&g_scratch[bin], s_histogram[bin]);
@@ -306,12 +383,11 @@ __device__ __forceinline__ void parallel_reduce_histogram(int* s_histogram /*src
     cooperative_groups::this_grid().sync();
 
     if (tx < RADIX) {
-      // broadcast
       s_histogram[tx] = g_scratch[tx];
     }
     __syncthreads();
   }
-#endif  // end of stage 2  
+#endif
 }
 
 // TODO (yiakwy) : valid optimizatioin; applied to Top2048 pathway
@@ -587,6 +663,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
 
   // double buffer
   alignas(128) __shared__ int s_histogram_buf[2][RADIX + 128];
+  alignas(128) __shared__ int s_suffix[RADIX + 1];
 
   // block-level radix threshold
   alignas(128) __shared__ int s_threshold_bin_id;
@@ -663,19 +740,24 @@ __device__ void fast_topk_split_kv_cuda_tl(
   // stage 2 : aggregate radix histogram across blocks with NoC (requires compute arch >= 90) or L2 cache
   parallel_reduce_histogram(s_histogram/*src and dest*/, g_scratch/*dest*/, tx, is_split_mode, num_splits, split_idx, BLOCK_SIZE);
 
-  // stage 3 : global prefix sum to cover the most likely topK (upper bound) in each block
-  const auto run_cumsum = [&] { topk_common::radix_prefix_sum<2>(s_histogram_buf, tx); };
+  // stage 3 : one-wave suffix sum to cover the most likely topK (upper bound)
+  const auto run_cumsum = [&] {
+    if (warp_id == 0) {
+      topk_common::warp_suffix_sum_256(s_histogram, s_suffix, lane_id);
+    }
+    __syncthreads();
+  };
   run_cumsum();
 
   if (tx < RADIX) {
-    if (s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
+    if (s_suffix[tx] > topk && s_suffix[tx + 1] <= topk) {
       ::atomicExch(&s_threshold_bin_id, tx);
     }
   }
   __syncthreads();
 
   const int threshold_bin = s_threshold_bin_id;
-  int global_remainder = topk - s_histogram[threshold_bin + 1];
+  int global_remainder = topk - s_suffix[threshold_bin + 1];
 
   // if (blockIdx.x == 0 && blockIdx.y == 0 && tx == 0) {
   //   printf("s_histogram[%d]=%d\n", threshold_bin - 1, s_histogram[threshold_bin - 1]);
@@ -694,20 +776,20 @@ __device__ void fast_topk_split_kv_cuda_tl(
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
       // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
-  
+
       const auto& _idx = idx - start_offset;
       int bin;
-  
+
       if (_idx < MAX_BIN_CACHE) {
         bin = bin_cache[_idx];
       } else {
         bin = topk_common::convert_to_uint8(input[idx + row_start]);
       }
-  
+
       if (bin > threshold_bin) {
         int local_pos = atomicAdd(&s_write_ptr, 1);
         int global_pos = s_block_offset + local_pos;
-  
+
         if (global_pos < topk) {
           index[global_pos] = idx;
         }
@@ -725,10 +807,10 @@ __device__ void fast_topk_split_kv_cuda_tl(
 
     for (unsigned int idx = start_offset + tx; idx < end_offset && s_write_ptr < topk; idx += BLOCK_SIZE) {
       // int bin = topk_common::convert_to_uint8(input[idx + row_start]);
-  
+
       const auto& _idx = idx - start_offset;
       int bin;
-      
+
       if (_idx < MAX_BIN_CACHE) {
         bin = bin_cache[_idx];
 
@@ -737,7 +819,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
         if (bin > threshold_bin) {
           int local_pos = atomicAdd(&s_write_ptr, 1);
           int global_pos = s_block_offset + local_pos;
-          
+
           if (global_pos < topk) {
             index[global_pos] = idx;
           }
@@ -762,7 +844,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
         if (bin > threshold_bin) {
           int local_pos = atomicAdd(&s_write_ptr, 1);
           int global_pos = s_block_offset + local_pos;
-    
+
           if (global_pos < topk) {
             index[global_pos] = idx;
           }
@@ -780,7 +862,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
           }
         }
       }
-    }    
+    }
     __syncthreads();
 
     // if (tx == 0) {
@@ -816,19 +898,19 @@ __device__ void fast_topk_split_kv_cuda_tl(
       run_cumsum();
 
       if (tx < RADIX) {
-        if (s_histogram[tx] > global_remainder && s_histogram[tx + 1] <= global_remainder) {
+        if (s_suffix[tx] > global_remainder && s_suffix[tx + 1] <= global_remainder) {
           ::atomicExch(&s_threshold_bin_id, tx);
         }
       }
       __syncthreads();
 
       auto next_threshold_bin = s_threshold_bin_id;
-      auto next_global_remainder = global_remainder - s_histogram[next_threshold_bin + 1];
+      auto next_global_remainder = global_remainder - s_suffix[next_threshold_bin + 1];
 
       if (tx == 0) {
         s_block_count = 0;
         s_write_ptr = 0;
-    
+
         s_last_block_write_offset = 0;
       }
       __syncthreads();
@@ -843,7 +925,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
           if (bin > next_threshold_bin) {
             int local_pos = atomicAdd(&s_write_ptr, 1);
             int global_pos = s_block_offset + local_pos;
-  
+
             if (global_pos < global_remainder) {
               index[global_pos] = s_idx_cur[0][idx];
             }
@@ -852,7 +934,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
       } else {
         if (tx < RADIX + 1) {
           s_histogram[tx] = 0;
-        }     
+        }
         if (tx == 0) {
           s_num_input[0] = 0;
         }
@@ -898,7 +980,7 @@ __device__ void fast_topk_split_kv_cuda_tl(
 #else
       auto grid = cooperative_groups::this_grid();
       grid.sync();
-#endif  
+#endif
 
     } while (++round < 4 && global_remainder > num_splits); // end of do-while loop for global radix refinement
 
@@ -945,6 +1027,13 @@ __device__ void fast_topk_split_kv_cuda_tl(
         for (unsigned int p = tx; p < s_num_input[0]; p += BLOCK_SIZE) {
           s_val[0][p] = static_cast<Tval>(input[s_idx_fin[0][p] + row_start]);
         }
+        // The final insertion sort writes local candidate indices into the
+        // output segment before converting them to global indices below.
+        // A caller-owned/reused `out` would otherwise contain stale global
+        // indices, which atomicUpdateMaxIndex would use to index s_val.
+        for (int i = tx; i < global_remainder; i += BLOCK_SIZE) {
+          index[i] = -1;
+        }
         __syncthreads();
 
         if (tx < s_num_input[0]) {
@@ -967,17 +1056,21 @@ __device__ void fast_topk_split_kv_cuda_tl(
         }
         __syncthreads();
       } // end of split_idx == 0
-      
+
       cluster.sync();
 #else
       auto grid = cooperative_groups::this_grid();
       grid.sync();
       // NOTE (yiakwy) : we will support it soon, but definitely sycn via L2 cache will increase latency
-#endif      
+#endif
     }
   } // end of global_remainder > 0 case
 }
 
+// v2: whole-device multi-cluster split-radix (cooperative launch + 8-CTA NoC
+// clusters). Included before the harnessed wrapper so the latter can reuse
+// topk_split_kv_v2::fast_topk_hist_phase.
+#include "topk_split_kv_v2.cuh"
 #include "topk_harnessed.cuh"
 
 template <int TopK>
@@ -1087,9 +1180,12 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // prefill
 
     const auto idx_0 = tid;
     const auto pos_0 = s_indices[idx_0];
+
     dst_page_entry[idx_0] = src_page_entry[pos_0];
+
     const auto idx_1 = tid + kThreadsPerBlock;
     const auto pos_1 = s_indices[idx_1];
+
     dst_page_entry[idx_1] = src_page_entry[pos_1];
   }
 }
@@ -1282,12 +1378,279 @@ void launch_topk_kernel_harnessed(
 #endif // ENABLE_HOPPER
 }
 
+#if ENABLE_HOPPER
+
+// ---------------------------------------------------------------------------
+// v2 host side: persistent scratch + cooperative/cluster launchers.
+// ---------------------------------------------------------------------------
+constexpr int kTopkV2MaxDevices = 16;
+
+struct TopkV2ScratchSlot {
+  int* ptr = nullptr;
+  size_t capacity = 0;
+};
+
+TopkV2ScratchSlot g_topk_v2_scratch[kTopkV2MaxDevices];
+std::mutex g_topk_v2_scratch_mutex;
+
+// Scratch is allocated once per device and grown on demand; it is never
+// freed, so a CUDA graph captured after the first call keeps a stable
+// pointer.  (Growth only happens for a larger B / split count.)
+int* topk_v2_scratch_for_device(size_t ints) {
+  int device = 0;
+  if (::cudaGetDevice(&device) != cudaSuccess) {
+    (void)::cudaGetLastError();
+    return nullptr;
+  }
+  if (device < 0 || device >= kTopkV2MaxDevices) {
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(g_topk_v2_scratch_mutex);
+  auto& slot = g_topk_v2_scratch[device];
+  if (slot.ptr != nullptr && slot.capacity >= ints) {
+    return slot.ptr;
+  }
+  if (slot.ptr != nullptr) {
+    (void)::cudaFree(slot.ptr);
+    slot.ptr = nullptr;
+    slot.capacity = 0;
+  }
+
+  const size_t alloc_ints = ints + ints / 2 + 1024;
+  int* ptr = nullptr;
+  if (::cudaMalloc(reinterpret_cast<void**>(&ptr), alloc_ints * sizeof(int)) != cudaSuccess) {
+    (void)::cudaGetLastError();
+    return nullptr;
+  }
+  // Sampled v2 keeps its arrival/candidate counters in this scratch and
+  // resets them at kernel exit; the very first launch needs a zeroed base.
+  (void)::cudaMemset(ptr, 0, alloc_ints * sizeof(int));
+  slot.ptr = ptr;
+  slot.capacity = alloc_ints;
+  return ptr;
+}
+
+static inline bool topk_split_v2_enabled() {
+  static const bool enabled = [] {
+    const char* s = std::getenv("FLASH_FLOAT_TOPK_SPLIT_V2");
+    return s == nullptr ? true : std::atoi(s) != 0;
+  }();
+  return enabled;
+}
+
+static inline bool topk_split_v2_harness_enabled() {
+  static const bool enabled = [] {
+    const char* s = std::getenv("FLASH_FLOAT_TOPK_SPLIT_V2_HARNESS");
+    return s != nullptr && std::atoi(s) != 0;
+  }();
+  return enabled;
+}
+
+template <int TopK, bool Harnessed>
+bool launch_topk_phase_a_v2(
+    const FastTopKParams& params,
+    dim3 grid,
+    int* scratch,
+    cudaStream_t stream,
+    bool report) {
+  int blocks_per_sm = 0;
+  cudaError_t occ;
+  if constexpr (Harnessed) {
+    occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_sm, topk_kernel_harnessed_v2<TopK>, kThreadsPerBlock, 0);
+  } else {
+    occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_sm, topk_kernel_v2<TopK>, kThreadsPerBlock, 0);
+  }
+  if (occ != cudaSuccess || blocks_per_sm <= 0) {
+    if (report) {
+      std::printf("[topk][v2] occupancy failed: %s blocks_per_sm=%d\n",
+                  ::cudaGetErrorString(occ), blocks_per_sm);
+    }
+    (void)cudaGetLastError();
+    return false;
+  }
+  const long long grid_blocks = static_cast<long long>(grid.x) * grid.y;
+  if (grid_blocks > static_cast<long long>(blocks_per_sm) * device_sm_count()) {
+    if (report) {
+      std::printf("[topk][v2] grid too large: %lld > %d x %d\n", grid_blocks,
+                  blocks_per_sm, device_sm_count());
+    }
+    return false;
+  }
+
+  cudaLaunchConfig_t config = {0};
+  config.gridDim = grid;
+  config.blockDim = dim3(kThreadsPerBlock, 1, 1);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+
+  cudaLaunchAttribute attr[2];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim = {1, topk_split_kv_v2::kClusterSize, 1};
+  attr[1].id = cudaLaunchAttributeCooperative;
+  attr[1].val.cooperative = 1;
+  config.attrs = attr;
+  config.numAttrs = 2;
+
+  // Cluster occupancy is GPC-local, so the per-SM block check above is not
+  // sufficient (e.g. one 1-block/SM cluster per GPC on GB10).
+  const void* kernel_ptr = Harnessed
+      ? reinterpret_cast<const void*>(&topk_kernel_harnessed_v2<TopK>)
+      : reinterpret_cast<const void*>(&topk_kernel_v2<TopK>);
+  int max_clusters = 0;
+  const auto cluster_occ =
+      cudaOccupancyMaxActiveClusters(&max_clusters, kernel_ptr, &config);
+  if (cluster_occ == cudaSuccess && max_clusters > 0 &&
+      grid_blocks > static_cast<long long>(max_clusters) * topk_split_kv_v2::kClusterSize) {
+    if (report) {
+      std::printf("[topk][v2] cluster grid too large: %lld > %d clusters x %d\n",
+                  grid_blocks, max_clusters, topk_split_kv_v2::kClusterSize);
+    }
+    return false;
+  }
+
+  cudaError_t err;
+  if constexpr (Harnessed) {
+    err = cudaLaunchKernelEx(
+        &config, topk_kernel_harnessed_v2<TopK>, params, scratch, true);
+  } else {
+    err = cudaLaunchKernelEx(&config, topk_kernel_v2<TopK>, params, scratch, true);
+  }
+  if (err != cudaSuccess) {
+    if (report) {
+      std::printf("[topk][v2] phase A launch failed: %s\n", ::cudaGetErrorString(err));
+    }
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (report) {
+    std::printf(
+        "[topk][v2] phase A topk=%d grid=(%u,%u) blocks_per_sm=%d\n",
+        TopK, grid.x, grid.y, blocks_per_sm);
+  }
+  return true;
+}
+
+template <int TopK, bool Harnessed>
+bool launch_topk_kernel_v2_impl(
+    const FastTopKParams& params,
+    dim3 grid,
+    cudaStream_t stream) {
+  const bool report = [] {
+    const char* env = std::getenv("FLASH_FLOAT_TOPK_GEOMETRY");
+    return env != nullptr && std::atoi(env) != 0;
+  }();
+
+  const int num_splits = static_cast<int>(grid.y);
+  const size_t scratch_ints =
+      static_cast<size_t>(grid.x) * topk_split_kv_v2::row_scratch_ints(num_splits);
+  int* scratch = topk_v2_scratch_for_device(scratch_ints);
+  if (scratch == nullptr) {
+    if (report) {
+      std::printf("[topk][v2] scratch alloc failed (%zu ints)\n", scratch_ints);
+    }
+    return false;
+  }
+
+  if (!launch_topk_phase_a_v2<TopK, Harnessed>(
+          params, grid, scratch, stream, report)) {
+    return false;
+  }
+  if (report) {
+    std::printf("[topk][v2] launched topk=%d grid=(%u,%u) scratch=%zu ints\n",
+                TopK, grid.x, grid.y, scratch_ints);
+  }
+  return true;
+}
+
+template <int TopK>
+bool launch_topk_kernel_v2(
+    const FastTopKParams& params,
+    dim3 grid,
+    cudaStream_t stream) {
+  return launch_topk_kernel_v2_impl<TopK, false>(params, grid, stream);
+}
+
+template <int TopK>
+bool launch_topk_kernel_harnessed_v2(
+    const FastTopKParams& params,
+    dim3 grid,
+    cudaStream_t stream) {
+  return launch_topk_kernel_v2_impl<TopK, true>(params, grid, stream);
+}
+
+// Launch the whole-device v2 kernel for one row (B == 1).  Returns false when
+// the geometry/scratch/launch gate fails so the caller can keep v1.
+template <int TopK, bool Harnessed>
+bool try_launch_topk_v2(
+    const FastTopKParams& params,
+    int B,
+    int row_length,
+    cudaStream_t stream) {
+  if (B != 1 || row_length <= TopK) {
+    return false;
+  }
+  const int active_blocks = topk_v2_active_blocks();
+  if (active_blocks < 2 * topk_split_kv_v2::kClusterSize) {
+    return false;
+  }
+  topk_v2_report_geometry_once();
+  const dim3 grid(1, static_cast<unsigned int>(active_blocks), 1);
+  if constexpr (Harnessed) {
+    return launch_topk_kernel_harnessed_v2<TopK>(params, grid, stream);
+  } else {
+    return launch_topk_kernel_v2<TopK>(params, grid, stream);
+  }
+}
+
+template <int TopK>
+inline bool try_launch_topk_v2_topk(
+    const FastTopKParams& params,
+    int B,
+    int row_length,
+    cudaStream_t stream,
+    bool harnessed) {
+  if (harnessed) {
+    return try_launch_topk_v2<TopK, true>(params, B, row_length, stream);
+  }
+  return try_launch_topk_v2<TopK, false>(params, B, row_length, stream);
+}
+
+inline bool try_launch_topk_v2_dispatch(
+    const FastTopKParams& params,
+    int B,
+    int topk,
+    int row_length,
+    cudaStream_t stream,
+    bool harnessed = false) {
+  if (!topk_split_v2_enabled()) {
+    return false;
+  }
+  if (harnessed && !topk_split_v2_harness_enabled()) {
+    return false;
+  }
+  switch (topk) {
+    case 512:
+      return try_launch_topk_v2_topk<512>(params, B, row_length, stream, harnessed);
+    case 1024:
+      return try_launch_topk_v2_topk<1024>(params, B, row_length, stream, harnessed);
+    case 2048:
+      return try_launch_topk_v2_topk<2048>(params, B, row_length, stream, harnessed);
+    default:
+      return false;
+  }
+}
+
+#endif  // ENABLE_HOPPER
+
 // 16-CTA has better perforamnce in Small-K long-L workload.
 static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int split_kv) {
 #if ENABLE_HOPPER
   if ((topk == 512 || topk == 1024 || topk == 2048) && B <= 4) {
     // split_kv = MIN(CEILDIV(SMs, B), 16);
-    split_kv = MIN(CEILDIV(device_sm_count(), B), 16);
+    split_kv = MIN(CEILDIV(device_sm_count(), B), device_max_cluster_dim());
   }
 #endif
   return split_kv;
@@ -1317,7 +1680,7 @@ static inline unsigned int smallk_widen_split_kv(int topk, int B, unsigned int s
 //     short path needs ~144 KiB LDS vs 64 KiB available).
 // Both kernels expose the same launch_topk_kernel_small_k-style signature and
 // return true only after enqueueing.  Returns false when neither ran; the
-// caller then keeps the existing distributed/3-stage path.
+// caller then keeps the existing distributed/default path.
 inline bool try_launch_fused_small_k(
     const FastTopKParams& params,
     float* values,
@@ -1386,7 +1749,7 @@ inline bool try_launch_fused_small_k(
 
 #ifdef USE_TVM_FFI
 
-bool tvm_jit_fast_topk_launch(
+bool fast_topk_default_tvm_interface(
     tvm::ffi::TensorView score,
     tvm::ffi::TensorView indices,
     tvm::ffi::TensorView values,
@@ -1439,6 +1802,20 @@ bool tvm_jit_fast_topk_launch(
       return amdgpu::fast_topk_split_kv(params, B, topk, L, stream, values_ptr,
                                         sort_output != 0);
     }
+    return false;
+  }
+#endif
+
+#if ENABLE_HOPPER
+  // v2 whole-device multi-cluster split (B == 1 long rows); v1 below is the
+  // fallback when the geometry/scratch/launch gate rejects it.
+  if (try_launch_topk_v2_dispatch(params, B, topk, L, stream, false)) {
+    const auto rc = cudaGetLastError();
+    if (rc != cudaSuccess) {
+      throw std::runtime_error(
+          std::string("fast_topk split_v2 failed: ") + ::cudaGetErrorString(rc));
+    }
+    return false;
   }
 #endif
 
@@ -1479,12 +1856,213 @@ bool tvm_jit_fast_topk_launch(
   return false;
 }
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk, tvm_jit_fast_topk_launch);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk, fast_topk_default_tvm_interface);
+// Explicitly named TVM-FFI entry aligned with fast_topk_default_impl.
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk_interface, fast_topk_default_tvm_interface);
 #endif  // USE_TVM_FFI
 
 
+namespace multi_cluster {
+#ifndef MULTI_CLUSTER_BINS
+#define MULTI_CLUSTER_BINS 4096
+#endif
+static_assert(MULTI_CLUSTER_BINS == 4096,
+              "MULTI_CLUSTER_BINS=256 failed exactness probing; keep 4096");
+constexpr int NBINS=MULTI_CLUSTER_BINS, KEY_SHIFT=4, THREADS=1024;
+constexpr int ITEMS=(NBINS + THREADS - 1) / THREADS;
+
+__device__ __forceinline__ uint32_t multi_cluster_key(float x) {
+  return topk_common::legacy_non_monotonic::coarse_key_fp16_12(x);
+}
+constexpr int RB=8, RS=256;
+__device__ __forceinline__ int row_of(int B,int total,int cid){ if(B<=1) return 0; int base=total/B,rem=total%B,st=0; for(int r=0;r<B;++r){int cnt=base+(r<rem); if(cid<st+cnt) return r; st+=cnt;} return B-1; }
+__device__ __forceinline__ void threshold_bins_256(
+    const int* h, int target, int* out) {
+  if (threadIdx.x == 0) {
+    int cum = 0;
+    *out = 0;
+    for (int b = NBINS - 1; b >= 0; --b) {
+      cum += h[b];
+      if (cum >= target) { *out = b; break; }
+    }
+  }
+}
+
+__device__ __forceinline__ void threshold_bins_4096(
+    const int* h, int target, int* sh, int* wt, int* wp, int* out) {
+  int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  for (int i = tid; i < NBINS; i += blockDim.x) sh[i] = h[i];
+  __syncthreads();
+  int ts = 0;
+#pragma unroll
+  for (int j = 0; j < ITEMS; ++j) ts += sh[tid * ITEMS + j];
+  int inc = ts;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    int n = __shfl_up_sync(0xffffffffu, inc, off);
+    if (lane >= off) inc += n;
+  }
+  int we = inc - ts;
+  if (lane == 31) wt[warp] = inc;
+  __syncthreads();
+  if (warp == 0) {
+    int w = wt[lane], wi = w;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      int n = __shfl_up_sync(0xffffffffu, wi, off);
+      if (lane >= off) wi += n;
+    }
+    wp[lane] = wi - w;
+  }
+  __syncthreads();
+  int total = wp[31] + wt[31];
+  int pb = wp[warp] + we;
+  if (total < target) {
+    if (tid == 0) *out = 0;
+  } else {
+    int tg = total - target, loc = 0;
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+      int b = tid * ITEMS + j;
+      int bf = pb + loc;
+      loc += sh[b];
+      int af = pb + loc;
+      if (bf <= tg && af > tg) *out = b;
+    }
+  }
+}
+
+__device__ __forceinline__ void multi_cluster_append_one(
+    float x, int idx, bool pred, int lane, int cid, int cap,
+    int* __restrict__ lcount, float* __restrict__ cval,
+    int* __restrict__ cidx) {
+  const unsigned mask = __ballot_sync(0xffffffffu, pred);
+  int base = 0;
+  const int lead = __ffs(mask) - 1;
+  if (mask && lane == lead) base = atomicAdd(&lcount[cid], __popc(mask));
+  base = __shfl_sync(0xffffffffu, base, mask == 0 ? 0 : lead);
+  if (pred && mask) {
+    const int pos = base + __popc(mask & ((1u << lane) - 1u));
+    if (pos < cap) {
+      cval[(size_t)cid * cap + pos] = x;
+      cidx[(size_t)cid * cap + pos] = idx;
+    }
+  }
+}
+
+__global__ void topk_kernel_multi_cluster(const float* __restrict__ scores,int L,int B,int num_clusters,int split_kv,int stride,int k_sample,int K,int cap,
+  int* __restrict__ lhist,int* __restrict__ lthr,int* __restrict__ lcount,
+  float* __restrict__ cval,int* __restrict__ cidx,
+  int* __restrict__ done,int* __restrict__ fallback,
+  int* __restrict__ mhist,int* __restrict__ mctl,int* __restrict__ out){
+  __shared__ int sh[NBINS]; __shared__ int wt[32],wp[32];
+  const int cid=blockIdx.y, cta=blockIdx.x, tid=threadIdx.x, lane=tid&31;
+  const int row=row_of(B,num_clusters,cid);
+  const float* rp=scores+(size_t)row*L;
+  const int chunk=(L+num_clusters-1)/num_clusters; const int cs=cid*chunk, ce=min(cs+chunk,L);
+  const int sub=(ce-cs+split_kv-1)/split_kv; const int st=cs+cta*sub, en=min(st+sub,ce);
+  for(int i=tid;i<NBINS;i+=blockDim.x) sh[i]=0; __syncthreads();
+  for(int i=st+tid*stride;i<en;i+=blockDim.x*stride) atomicAdd(&sh[multi_cluster_key(rp[i])],1);
+  __syncthreads();
+  cg::cluster_group cl=cg::this_cluster(); cl.sync();
+  const int slice=NBINS/split_kv, lo=cta*slice, hi=min(lo+slice,NBINS);
+  for(int b=lo+tid;b<hi;b+=blockDim.x){int s=0; for(int r=0;r<split_kv;++r){int* p=cl.map_shared_rank(sh,r); s+=p[b];} lhist[(size_t)cid*NBINS+b]=s;}
+  __threadfence(); cl.sync(); __threadfence();
+  if (cta == 0) {
+    threshold_bins_4096(lhist + (size_t)cid * NBINS, k_sample, sh, wt, wp,
+                        lthr + cid);
+  }
+  cl.sync();
+  const int t=lthr[cid];
+  const int st4 = (st + 3) & ~3;
+  const int vec_end = en & ~3;
+
+  // Scalar prologue: align the CTA range to a float4 boundary.  Keep the
+  // iteration count warp-uniform because append_one uses __ballot_sync.
+  const int pro_end = min(st4, en);
+  const int npro = pro_end > st ? (pro_end - st + blockDim.x - 1) / blockDim.x : 0;
+  for (int it = 0; it < npro; ++it) {
+    const int i = st + it * blockDim.x + tid;
+    const bool act = i < pro_end;
+    const float x = act ? rp[i] : __int_as_float(0xff800000);
+    multi_cluster_append_one(
+        x, i, act && (multi_cluster_key(x) >= (uint32_t)t), lane, cid, cap,
+        lcount, cval, cidx);
+  }
+
+  // Vector body: four candidates per lane, one warp-aggregated cursor.
+  for (int base_i = st4; base_i < vec_end; base_i += blockDim.x * 4) {
+    const int i = base_i + tid * 4;
+    const bool act = (i + 3) < vec_end;
+    const float4 v = act
+        ? *reinterpret_cast<const float4*>(rp + i)
+        : make_float4(__int_as_float(0xff800000), __int_as_float(0xff800000),
+                      __int_as_float(0xff800000), __int_as_float(0xff800000));
+    const bool p0 = act && (multi_cluster_key(v.x) >= (uint32_t)t);
+    const bool p1 = act && (multi_cluster_key(v.y) >= (uint32_t)t);
+    const bool p2 = act && (multi_cluster_key(v.z) >= (uint32_t)t);
+    const bool p3 = act && (multi_cluster_key(v.w) >= (uint32_t)t);
+    const unsigned m = (p0 ? 1u : 0u) | (p1 ? 2u : 0u) |
+                       (p2 ? 4u : 0u) | (p3 ? 8u : 0u);
+    const int c = __popc(m);
+    int prefix = c;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, prefix, off);
+      if (lane >= off) prefix += n;
+    }
+    const int warp_total = __shfl_sync(0xffffffffu, prefix, 31);
+    int base = 0;
+    if (lane == 31 && warp_total > 0) base = atomicAdd(&lcount[cid], warp_total);
+    base = __shfl_sync(0xffffffffu, base, 31);
+    int pos = base + prefix - c;
+    if (p0) { if (pos < cap) { cval[(size_t)cid*cap+pos] = v.x; cidx[(size_t)cid*cap+pos] = i; } ++pos; }
+    if (p1) { if (pos < cap) { cval[(size_t)cid*cap+pos] = v.y; cidx[(size_t)cid*cap+pos] = i+1; } ++pos; }
+    if (p2) { if (pos < cap) { cval[(size_t)cid*cap+pos] = v.z; cidx[(size_t)cid*cap+pos] = i+2; } ++pos; }
+    if (p3) { if (pos < cap) { cval[(size_t)cid*cap+pos] = v.w; cidx[(size_t)cid*cap+pos] = i+3; } ++pos; }
+  }
+
+  // Scalar tail.
+  const int ntail = en > vec_end ? (en - vec_end + blockDim.x - 1) / blockDim.x : 0;
+  for (int it = 0; it < ntail; ++it) {
+    const int i = vec_end + it * blockDim.x + tid;
+    const bool act = i < en;
+    const float x = act ? rp[i] : __int_as_float(0xff800000);
+    multi_cluster_append_one(
+        x, i, act && (multi_cluster_key(x) >= (uint32_t)t), lane, cid, cap,
+        lcount, cval, cidx);
+  }
+  __threadfence(); cl.sync();
+  if(cta==0 && tid==0){if(lcount[cid]<K||lcount[cid]>cap) atomicExch(fallback,1); __threadfence(); int old=atomicAdd(done,1); mctl[5+cid]=(old==num_clusters-1);}
+  cl.sync();
+  if(!mctl[5+cid]) return;
+  if(cta==0 && tid==0){mctl[0]=0;mctl[1]=0;mctl[2]=0;mctl[3]=0;mctl[4]=cid;}
+  cl.sync();
+  unsigned int prefix=0; int remaining=K;
+  for(int shift=24;shift>=0;shift-=RB){
+    for(int b=tid;b<RS;b+=blockDim.x) sh[b]=0; cl.sync();
+    const int g=cta*blockDim.x+tid, gs=split_kv*blockDim.x;
+    for(int cc=0;cc<num_clusters;++cc){int n=min(lcount[cc],cap); for(int i=g;i<n;i+=gs){uint32_t key=topk_common::ordered_float(cval[(size_t)cc*cap+i]); bool inp=(shift+RB>=32)||((key>>(shift+RB))==(prefix>>(shift+RB))); if(inp) atomicAdd(&sh[(key>>shift)&(RS-1)],1);}}
+    __syncthreads();
+    for(int b=tid;b<RS;b+=blockDim.x) mhist[cta*RS+b]=sh[b];
+    __threadfence(); cl.sync(); __threadfence();
+    if(cta==0){for(int b=tid;b<RS;b+=blockDim.x){int s=0; for(int r=0;r<split_kv;++r) s+=mhist[r*RS+b]; sh[b]=s;}
+      __syncthreads(); if(tid==0){int cum=0,bs=0; for(int b=RS-1;b>=0;--b){cum+=sh[b]; if(cum>=remaining){bs=b;break;}} mctl[0]=bs; mctl[1]=cum-sh[bs]; __threadfence();}}
+    cl.sync(); __threadfence(); prefix|=(unsigned)mctl[0]<<shift; remaining-=mctl[1]; cl.sync();
+  }
+  if(cta==0 && tid==0){mctl[2]=0;mctl[3]=0;mctl[4]=(int)prefix;} cl.sync();
+  const int g=cta*blockDim.x+tid, gs=split_kv*blockDim.x;
+  for(int cc=0;cc<num_clusters;++cc){int n=min(lcount[cc],cap); for(int i=g;i<n;i+=gs){uint32_t key=topk_common::ordered_float(cval[(size_t)cc*cap+i]);
+    if(key>prefix){int pos=atomicAdd(&mctl[3],1); if(pos<K) out[row*K+pos]=cidx[(size_t)cc*cap+i];}
+    else if(key==prefix){int tie=atomicAdd(&mctl[2],1); if(tie<remaining){int pos=atomicAdd(&mctl[3],1); if(pos<K) out[row*K+pos]=cidx[(size_t)cc*cap+i];}}}}
+  cl.sync();
+  if(cta==0 && tid==0) done[0]=0;
+  if(cta==0){for(int i=tid;i<num_clusters;i+=blockDim.x) lcount[i]=0;}
+}
+} // namespace
+
 #if !defined(USE_TVM_FFI)
-bool fast_topk_interface(
+bool fast_topk_default_impl(
     const at::Tensor& score,
     at::Tensor& indices,
     std::optional<at::Tensor> values_opt,
@@ -1524,21 +2102,18 @@ bool fast_topk_interface(
 #if defined(__HIP_PLATFORM_AMD__)
   // NOTE (yiakwy) : let the CUDA fallback run through hipify with
   // FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK=1.
-  // 
+  //
   // gfx1151 keeps the amdgpu pipeline as there is no cooperative launch.
   static const bool use_cuda_fallback = [] {
     const char* s = std::getenv("FLASH_FLOAT_TOPK_AMDGPU_CUDA_FALLBACK");
     return s != nullptr && std::atoi(s) != 0;
   }();
   if (!use_cuda_fallback) {
-    const int L_amdgpu = static_cast<int>(score.size(1));
-    if (L_amdgpu > 0) {
-      return amdgpu::fast_topk_split_kv(
-          params, static_cast<int>(B), topk, L_amdgpu, stream, values_ptr,
-          sort_output);
-    }
+    return amdgpu::fast_topk_split_kv(
+        params, static_cast<int>(B), topk, L, stream, values_ptr,
+        sort_output);
   }
-#endif
+#endif // defined(__HIP_PLATFORM_AMD__)
 
 #if ENABLE_HOPPER
   // NOTE(yiakwy) : in hopper platform only maximum 8 blocks per cluster are supported to use NoC
@@ -1546,7 +2121,7 @@ bool fast_topk_interface(
 #else
   // const int max_kv_split = SMs;
   const int max_kv_split = device_sm_count();
-#endif
+#endif // ENABLE_HOPPER
 
   // Ablation override (read once per process)
   static const int split_override = [] {
@@ -1583,12 +2158,14 @@ bool fast_topk_interface(
     } else {
       split_kv = MIN(split_kv, 128);
     }
-#endif
-  }
+#endif // ENABLE_HOPPER
+  } // if (B < device_sm_count()/*B < SMs*/)
+
   split_kv = smallk_widen_split_kv(topk, static_cast<int>(B), split_kv);
+
   if (split_override > 0) {
     // Software is limited to 8 CTAs per cluster; Hopper hard limit is 16 CTAs per cluster.
-    split_kv = MIN(split_override, 16);
+    split_kv = MIN(split_override, device_max_cluster_dim());
   }
 
   dim3 grid(B, split_kv, 1);
@@ -1604,7 +2181,7 @@ bool fast_topk_interface(
   }
 #else
   (void)scratch_ptr;
-#endif
+#endif // !ENABLE_HOPPER
 
   const bool use_harnessed = (topk == 512 || topk == 1024) && L > 0 && L <= 32768;
 
@@ -1615,6 +2192,15 @@ bool fast_topk_interface(
   // See top_small_k.cuh. Long-L top2048 keeps the distributed cluster path.
 
   if (use_harnessed) {
+#if ENABLE_HOPPER
+    // Harnessed v2 is opt-in (short rows usually prefer the low-split v1).
+    if (try_launch_topk_v2_dispatch(params, B, topk, L, stream, true)) {
+      const auto rc = cudaGetLastError();
+      TORCH_CHECK(rc == cudaSuccess, "fast_topk split_v2 harness failed: ",
+                  ::cudaGetErrorString(rc));
+      return false;
+    }
+#endif // ENABLE_HOPPER
     // Independent split budget for the harnessed path (can exceed the 8-CTA
     // portable cluster cap, up to the non-portable max), so a single row can
     // occupy more SMs at short L. `bs`-dependent: CEILDIV(device_sm_count(), B).
@@ -1627,20 +2213,31 @@ bool fast_topk_interface(
     } else {
       launch_topk_kernel_harnessed<1024>(params, grid_h, block, split_h, scratch_ptr, stream);
     }
-  } else
-  switch (topk) {
-    case 512:
-      launch_topk_kernel<512>(params, grid, block, split_kv, scratch_ptr, stream);
-      break;
-    case 1024:
-      launch_topk_kernel<1024>(params, grid, block, split_kv, scratch_ptr, stream);
-      break;
-    case 2048:
-      launch_topk_kernel<2048>(params, grid, block, split_kv, scratch_ptr, stream);
-      break;
-    default:
-      TORCH_CHECK(false, "fast_topk unsupported topk=", topk, " (expected 512, 1024 or 2048)");
-  }
+  } else {
+#if ENABLE_HOPPER
+    // v2 whole-device multi-cluster split for long rows; v1 below is fallback.
+    if (try_launch_topk_v2_dispatch(params, B, topk, L, stream, false)) {
+      const auto rc = cudaGetLastError();
+      TORCH_CHECK(rc == cudaSuccess, "fast_topk split_v2 failed: ",
+                  ::cudaGetErrorString(rc));
+      return false;
+    }
+#endif // ENABLE_HOPPER
+    switch (topk) {
+      case 512:
+        launch_topk_kernel<512>(params, grid, block, split_kv, scratch_ptr, stream);
+        break;
+      case 1024:
+        launch_topk_kernel<1024>(params, grid, block, split_kv, scratch_ptr, stream);
+        break;
+      case 2048:
+        launch_topk_kernel<2048>(params, grid, block, split_kv, scratch_ptr, stream);
+        break;
+      default:
+        TORCH_CHECK(false, "fast_topk unsupported topk=", topk, " (expected 512, 1024 or 2048)");
+    }
+
+  } // if (use_harnessed)
 
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "topk kernel failed:", ::cudaGetErrorString(result));
@@ -1740,6 +2337,1363 @@ void fast_topk_transform_ragged_interface(
 }
 
 #include <torch/extension.h>
+std::vector<torch::Tensor> fast_topk_v3_multi_cluster_interface(torch::Tensor scores,torch::Tensor out,torch::Tensor lhist,torch::Tensor lthr,torch::Tensor lcount,torch::Tensor cval,torch::Tensor cidx,torch::Tensor done,torch::Tensor fallback,torch::Tensor mhist,torch::Tensor mctl,int64_t K,int64_t split_kv,int64_t num_clusters,int64_t cap,int64_t stride,int64_t margin){
+  int L=scores.size(1), B=scores.size(0); int ks=(int)((K*margin+stride-1)/stride);
+  const int max_cluster_dim = device_max_cluster_dim();
+  TORCH_CHECK(split_kv > 0 && split_kv <= max_cluster_dim,
+              "fast_topk_sampled cluster_size=", split_kv,
+              " exceeds the device limit of ", max_cluster_dim);
+  cudaStream_t stream=at::cuda::getCurrentCUDAStream();
+  cudaFuncSetAttribute(multi_cluster::topk_kernel_multi_cluster,cudaFuncAttributeNonPortableClusterSizeAllowed,1);
+  cudaLaunchConfig_t cfg={}; cfg.gridDim=dim3(split_kv,num_clusters,1); cfg.blockDim=dim3(multi_cluster::THREADS,1,1); cfg.dynamicSmemBytes=0; cfg.stream=stream;
+  cudaLaunchAttribute at[1]; at[0].id=cudaLaunchAttributeClusterDimension; at[0].val.clusterDim={(unsigned)split_kv,1,1}; cfg.attrs=at; cfg.numAttrs=1;
+  auto err=cudaLaunchKernelEx(&cfg,multi_cluster::topk_kernel_multi_cluster,scores.data_ptr<float>(),L,B,(int)num_clusters,(int)split_kv,(int)stride,ks,(int)K,(int)cap,
+    lhist.data_ptr<int>(),lthr.data_ptr<int>(),lcount.data_ptr<int>(),cval.data_ptr<float>(),cidx.data_ptr<int>(),
+    done.data_ptr<int>(),fallback.data_ptr<int>(),mhist.data_ptr<int>(),mctl.data_ptr<int>(),out.data_ptr<int>());
+  TORCH_CHECK(err==cudaSuccess, "fast_topk_sampled launch: ", cudaGetErrorString(err));
+  err=cudaGetLastError(); TORCH_CHECK(err==cudaSuccess, "fast_topk_sampled kernel: ", cudaGetErrorString(err));
+  return {out,lcount,fallback};
+}
+
+
+namespace topk_hist_radix {
+
+using topk_common::hist_inc;
+using topk_common::warp_suffix_sum_256;
+using topk_common::coll_scan_append;
+using topk_common::arrival_word;
+using topk_common::arrival_rank;
+using topk_common::ordered_float;
+
+constexpr int kRadix = 256;
+
+// JIT build switch: 1 compiles the fused head-cluster NoC refine path.
+// The Python side resolves "auto" per device before JIT so the kernel does
+// not carry both paths in one SRAM budget.
+#ifndef TOPK_HIST_NOC
+#define TOPK_HIST_NOC 0
+#endif
+
+// Experimental A/B: 1 = one-barrier all-gather in the head cluster,
+// 0 = original rank0 reduce + broadcast.  Set by the JIT flag of the same name.
+#ifndef TOPK_HEAD_REDUCE_ALLGATHER
+#define TOPK_HEAD_REDUCE_ALLGATHER 1
+#endif
+
+constexpr int kSampleBlocks = 128;
+constexpr int kBlockFloats = 32;
+constexpr int kSampleFloats = kSampleBlocks * kBlockFloats;
+
+__device__ __forceinline__ int find_bin(const int* suffix, int target) {
+  int lo = 0, hi = kRadix;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (suffix[mid] > target) lo = mid + 1;
+    else hi = mid;
+  }
+  const int b = lo - 1;
+  if (b >= 0 && b < kRadix && suffix[b] > target && suffix[b + 1] <= target) return b;
+  return -1;
+}
+
+__device__ __forceinline__ void hist16_inc(uint32_t* h, int b) {
+  atomicAdd(&h[b >> 1], (b & 1) ? 0x10000u : 1u);
+}
+
+__device__ __forceinline__ int hist16_get(const uint32_t* h, int b) {
+  const uint32_t w = h[b >> 1];
+  return (int)((b & 1) ? (w >> 16) : (w & 0xFFFFu));
+}
+
+// Exact single-CTA fallback used only when the sampled candidate window is
+// invalid.  It scans the row directly, so it is slower but always exact.
+__device__ __forceinline__ void fallback_topk_hist_single_cta(
+    const float* __restrict__ rp, int32_t* __restrict__ out,
+    int L, int K, int* s_hist, int* s_suffix,
+    int* s_prefix, int* s_remaining, int* s_out_pos, int* s_tie_pos) {
+  const int tid = threadIdx.x;
+  uint32_t prefix = 0;
+  int remaining = K;
+
+  for (int pass = 0; pass < 4; ++pass) {
+    const int shift = 24 - 8 * pass;
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+
+    const uint32_t match_shift =
+        (pass == 0) ? 32u : static_cast<uint32_t>(shift + 8);
+    for (int i = tid; i < L; i += blockDim.x) {
+      const uint32_t key = ordered_float(rp[i]);
+      if (pass == 0 || ((key >> match_shift) == (prefix >> match_shift))) {
+        atomicAdd(&s_hist[(key >> shift) & 0xFF], 1);
+      }
+    }
+    __syncthreads();
+
+    if (tid < 32) warp_suffix_sum_256(s_hist, s_suffix, tid);
+    __syncthreads();
+
+    if (tid == 0) {
+      int b = find_bin(s_suffix, remaining - 1);
+      if (b < 0) b = 0;
+      const int next = remaining - s_suffix[b + 1];
+      if (next <= 0) {
+        prefix |= static_cast<uint32_t>(b) << shift;
+        if (shift > 0) prefix |= (1u << shift) - 1u;
+        remaining = 0;
+      } else {
+        prefix |= static_cast<uint32_t>(b) << shift;
+        remaining = next;
+      }
+      *s_prefix = static_cast<int>(prefix);
+      *s_remaining = remaining;
+    }
+    __syncthreads();
+
+    prefix = static_cast<uint32_t>(*s_prefix);
+    remaining = *s_remaining;
+    if (remaining == 0) break;
+  }
+
+  if (tid == 0) {
+    *s_out_pos = 0;
+    *s_tie_pos = 0;
+  }
+  __syncthreads();
+
+  for (int i = tid; i < L; i += blockDim.x) {
+    const uint32_t key = ordered_float(rp[i]);
+    if (key > prefix) {
+      const int pos = atomicAdd(s_out_pos, 1);
+      if (pos < K) out[pos] = i;
+    } else if (key == prefix && remaining > 0) {
+      const int tie = atomicAdd(s_tie_pos, 1);
+      if (tie < remaining) {
+        const int pos = atomicAdd(s_out_pos, 1);
+        if (pos < K) out[pos] = i;
+      }
+    }
+  }
+  __syncthreads();
+}
+
+// Clean workspace view shared by the host launcher and the hist kernel.  The
+// Python side passes one workspace list; the host validates it once and the
+// kernel head binds these names, so no mode-specific magic indices leak into
+// the device code.
+struct HistRadixWorkspace {
+  unsigned long long* g_candidate_buffer;
+  int* cnt_lo;
+  int* cnt_hi;
+  int* ovf;
+  unsigned long long* arrival;
+  int* fallback;
+  int* dbg;
+  unsigned long long* scratch;
+  unsigned long long* trace;
+  int* g_cursor;
+  int* gout_pos;
+  int* gtie_pos;
+};
+
+// Exact NoC refine shared by the standalone cluster-refine kernel and the
+// fused hist front-end.  The caller must launch an 8-CTA cluster and supply
+// the per-CTA shared arrays; every CTA in the head cluster executes this.
+template <int CTAS>
+__device__ __forceinline__ void cluster_radix_noc_body(
+    const unsigned long long* __restrict__ g_candidate_buffer,
+    const int* __restrict__ cnt_lo,
+    const int* __restrict__ ovf,
+    int* __restrict__ gout_pos,
+    int* __restrict__ gtie_pos,
+    int* __restrict__ out,
+    int* __restrict__ fallback,
+    int tau_hi24,
+    int K, int num_cta, int cap,
+    int* s_hist, int* s_hist2, int* s_suffix,
+    int* s_counts, int* s_off,
+    int* s_total, int* s_any_ovf,
+    int* s_prefix, int* s_remaining,
+    int* s_threshold, int* s_rem3) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  auto cluster = cg::this_cluster();
+  const int cta = cluster.block_rank();
+
+  if (tid < num_cta && tid < 512) {
+    s_counts[tid] = min(__ldcg(&cnt_lo[tid]), cap);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int acc = 0;
+    int any_ovf = 0;
+    for (int c = 0; c < num_cta; ++c) {
+      s_off[c] = acc;
+      acc += s_counts[c];
+      any_ovf |= __ldcg(&ovf[c]);
+    }
+    s_off[num_cta] = acc;
+    *s_total = acc;
+    *s_any_ovf = any_ovf;
+  }
+  __syncthreads();
+  const int total = *s_total;
+  if (tau_hi24 == 0 || num_cta > 512 || *s_any_ovf || total < K ||
+      total > num_cta * cap) {
+    if (tid == 0) fallback[0] = 1;
+    cluster.sync();
+    return;
+  }
+
+  // Round 1: 24-bit delta histogram, all CTAs reduce via DSMEM.
+  for (int b = tid; b < kRadix; b += blockDim.x) s_hist[b] = 0;
+  __syncthreads();
+  for (int c = cta; c < num_cta; c += CTAS) {
+    const int n = s_counts[c];
+    for (int j = tid; j < n; j += blockDim.x) {
+      const uint32_t key =
+          static_cast<uint32_t>(__ldcg(&g_candidate_buffer[(size_t)c * cap + j]) >> 32);
+      int d = static_cast<int>(key >> 8) - tau_hi24;
+      if (d < 0) continue;
+      if (d >= kRadix) d = kRadix - 1;
+      hist_inc(&s_hist[d]);
+    }
+  }
+  __syncthreads();
+#if TOPK_HEAD_REDUCE_ALLGATHER
+  parallel_reduce_histogram<true>(
+      s_hist, nullptr, tid, true, CTAS, cta, blockDim.x, s_hist2);
+#else
+  parallel_reduce_histogram<false>(
+      s_hist, nullptr, tid, true, CTAS, cta, blockDim.x);
+#endif
+#if TOPK_HEAD_REDUCE_ALLGATHER
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+#else
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+#endif
+  __syncthreads();
+  if (tid == 0) {
+    const int d = find_bin(s_suffix, K - 1);
+    if (d < 0 || d == kRadix - 1) {
+      fallback[0] = 1;
+    } else {
+      *s_prefix = tau_hi24 + d;
+      *s_remaining = K - s_suffix[d + 1];
+    }
+  }
+  __syncthreads();
+  if (fallback[0]) {
+    cluster.sync();
+    return;
+  }
+  const int prefix = *s_prefix;
+  const int remaining = *s_remaining;
+
+  // Round 2: low byte inside the crossing 24-bit prefix.
+  for (int b = tid; b < kRadix; b += blockDim.x) s_hist[b] = 0;
+  __syncthreads();
+  for (int c = cta; c < num_cta; c += CTAS) {
+    const int n = s_counts[c];
+    for (int j = tid; j < n; j += blockDim.x) {
+      const uint32_t key =
+          static_cast<uint32_t>(__ldcg(&g_candidate_buffer[(size_t)c * cap + j]) >> 32);
+      if (static_cast<int>(key >> 8) == prefix) {
+        hist_inc(&s_hist[key & 0xFF]);
+      }
+    }
+  }
+  __syncthreads();
+#if TOPK_HEAD_REDUCE_ALLGATHER
+  parallel_reduce_histogram<true>(
+      s_hist, nullptr, tid, true, CTAS, cta, blockDim.x, s_hist2);
+#else
+  parallel_reduce_histogram<false>(
+      s_hist, nullptr, tid, true, CTAS, cta, blockDim.x);
+#endif
+#if TOPK_HEAD_REDUCE_ALLGATHER
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+#else
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+#endif
+  __syncthreads();
+  if (tid == 0) {
+    const int b = find_bin(s_suffix, remaining - 1);
+    if (b < 0) {
+      fallback[0] = 1;
+    } else {
+      *s_threshold = (prefix << 8) | b;
+      *s_rem3 = remaining - s_suffix[b + 1];
+    }
+  }
+  __syncthreads();
+  if (fallback[0]) {
+    cluster.sync();
+    return;
+  }
+  const uint32_t threshold = static_cast<uint32_t>(*s_threshold);
+  const int tie_need = *s_rem3;
+
+  // Emit across the cluster; global counters keep the slots dense.
+  for (int c = cta; c < num_cta; c += CTAS) {
+    const int n = s_counts[c];
+    for (int j = tid; j < n; j += blockDim.x) {
+      const unsigned long long e = __ldcg(&g_candidate_buffer[(size_t)c * cap + j]);
+      const uint32_t key = static_cast<uint32_t>(e >> 32);
+      const uint32_t idx = static_cast<uint32_t>(e);
+      if (key > threshold) {
+        const int pos = atomicAdd(gout_pos, 1);
+        if (pos < K) out[pos] = static_cast<int>(idx);
+      } else if (key == threshold) {
+        const int tie = atomicAdd(gtie_pos, 1);
+        if (tie < tie_need) {
+          const int pos = atomicAdd(gout_pos, 1);
+          if (pos < K) out[pos] = static_cast<int>(idx);
+        }
+      }
+    }
+  }
+  cluster.sync();
+  if (cta == 0 && tid == 0 && *gout_pos != K) {
+    fallback[0] = 1;
+  }
+}
+
+template <bool UseNocRefine>
+__global__ void topk_kernel_hist_radix(
+    const float* __restrict__ scores,
+    int* __restrict__ out,
+    HistRadixWorkspace ws,
+    int diagnostics, int phase, int mode, int split_kv,
+    int L, int K, int num_cta, int cap, int sample_step) {
+  extern __shared__ uint32_t s_keys[];
+  __shared__ int s_hist[kRadix], s_hist2[kRadix], s_suffix[kRadix + 1];
+  __shared__ int s_pos, s_cnt_lo, s_cnt_hi;
+  __shared__ int s_tau_hi, s_tau_lo, s_is_last;
+  __shared__ int s_out_pos, s_tie_pos;
+  __shared__ int s_prefix, s_remaining, s_threshold;
+  __shared__ int s_counts[512], s_counts_hi[512], s_off[513], s_total_active, s_ovf[512];
+  __shared__ int s_sample_total, s_above_hi, s_above_lo, s_rem_hi;
+  __shared__ int s_warp[32], s_warp_off[32], s_use_hi;
+
+  unsigned long long* g_candidate_buffer = ws.g_candidate_buffer;
+  int* cnt_lo = ws.cnt_lo;
+  int* cnt_hi = ws.cnt_hi;
+  int* ovf = ws.ovf;
+  unsigned long long* arrival = ws.arrival;
+  int* fallback = ws.fallback;
+  int* dbg = ws.dbg;
+  unsigned long long* scratch = ws.scratch;
+  unsigned long long* trace = ws.trace;
+  int* g_cursor = ws.g_cursor;
+  int* gout_pos = ws.gout_pos;
+  int* gtie_pos = ws.gtie_pos;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+  const int row = blockIdx.y;
+  const int cta = blockIdx.x;
+  const int num_ctas = gridDim.x;
+  const int wi = row * num_ctas + cta;
+  const float* rp = scores + static_cast<size_t>(row) * L;
+  int* const out_row = out + static_cast<size_t>(row) * K;
+  g_candidate_buffer += static_cast<size_t>(row) * num_ctas * cap;
+  scratch += static_cast<size_t>(row) * num_ctas * cap;
+  cnt_lo += static_cast<size_t>(row) * num_ctas;
+  cnt_hi += static_cast<size_t>(row) * num_ctas;
+  ovf += static_cast<size_t>(row) * num_ctas;
+  arrival += row;
+  fallback += row;
+  gout_pos += row;
+  gtie_pos += row;
+  g_cursor += row;
+  trace += static_cast<size_t>(wi) * 16;
+  (void)trace;
+
+  TOPK_TRACE_DECL(hist);
+  TOPK_TRACE_DECL(suffix);
+  TOPK_TRACE_DECL(collect);
+  TOPK_TRACE_DECL(refine);
+  TOPK_TRACE_DECL(sort);
+  TOPK_TRACE_DECL(total);
+  TOPK_TRACE_BEGIN(total);
+  TOPK_TRACE_BEGIN(hist);
+
+  if (tid == 0) {
+    s_pos = 0; s_cnt_lo = 0; s_cnt_hi = 0;
+    s_tau_hi = 0; s_tau_lo = 0; s_is_last = 0;
+    s_out_pos = 0; s_tie_pos = 0;
+  }
+  for (int i = tid; i < kRadix; i += blockDim.x) { s_hist[i] = 0; s_hist2[i] = 0; }
+  __syncthreads();
+
+  // ---- one global sample pass: store keys + top-8 histogram ----
+  for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+    const float4 v = reinterpret_cast<const float4*>(rp + (size_t)b * sample_step)[lane & 7];
+    const uint32_t k0 = ordered_float(v.x), k1 = ordered_float(v.y);
+    const uint32_t k2 = ordered_float(v.z), k3 = ordered_float(v.w);
+    const int base = b * kBlockFloats + (lane & 7) * 4;
+    s_keys[base + 0] = k0; s_keys[base + 1] = k1;
+    s_keys[base + 2] = k2; s_keys[base + 3] = k3;
+    hist_inc(&s_hist[k0 >> 24]); hist_inc(&s_hist[k1 >> 24]);
+    hist_inc(&s_hist[k2 >> 24]); hist_inc(&s_hist[k3 >> 24]);
+  }
+  __syncthreads();
+
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+  __syncthreads();
+  TOPK_TRACE_END(hist);
+  TOPK_TRACE_BEGIN(suffix);
+
+  const int target_hi = max(1, (int)((long long)kSampleFloats * K * 9 / (4LL * L)));
+  const int target_lo = max(target_hi + 1,
+                            (int)((long long)kSampleFloats * K * 4 / (long long)L));
+  __shared__ int s_b0_hi, s_b0_lo;
+  if (tid == 0) {
+    s_sample_total = s_suffix[0];
+    s_b0_hi = (target_hi >= s_suffix[0]) ? 0 : find_bin(s_suffix, target_hi);
+    s_b0_lo = (target_lo >= s_suffix[0]) ? 0 : find_bin(s_suffix, target_lo);
+    s_above_hi = (s_b0_hi + 1 < kRadix) ? s_suffix[s_b0_hi + 1] : 0;
+    s_above_lo = (s_b0_lo + 1 < kRadix) ? s_suffix[s_b0_lo + 1] : 0;
+  }
+  __syncthreads();
+  const int b0_hi = s_b0_hi;
+  const int b0_lo = s_b0_lo;
+
+  // ---- level 2 for the high rung ----
+  for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+    const int base = b * kBlockFloats + (lane & 7) * 4;
+    const uint32_t k0 = s_keys[base + 0], k1 = s_keys[base + 1];
+    const uint32_t k2 = s_keys[base + 2], k3 = s_keys[base + 3];
+    if ((int)(k0 >> 24) == b0_hi) hist_inc(&s_hist2[(k0 >> 16) & 0xFF]);
+    if ((int)(k1 >> 24) == b0_hi) hist_inc(&s_hist2[(k1 >> 16) & 0xFF]);
+    if ((int)(k2 >> 24) == b0_hi) hist_inc(&s_hist2[(k2 >> 16) & 0xFF]);
+    if ((int)(k3 >> 24) == b0_hi) hist_inc(&s_hist2[(k3 >> 16) & 0xFF]);
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+  __syncthreads();
+  int tau_hi16 = 0, rem16 = 0;
+  if (tid == 0) {
+    const int rem = target_hi - s_above_hi;
+    const int b1 = find_bin(s_suffix, rem);
+    tau_hi16 = (b1 >= 0) ? ((b0_hi << 8) | b1) : 0;
+    rem16 = (b1 >= 0) ? (rem - s_suffix[b1 + 1]) : 0;
+    if (target_hi >= s_sample_total) { tau_hi16 = 0; rem16 = 0; }
+    s_tau_hi = tau_hi16;
+    s_rem_hi = rem16;
+  }
+  __syncthreads();
+  tau_hi16 = s_tau_hi;
+  rem16 = s_rem_hi;
+
+  // Third sample level: refine the high rung to 24 bits for a tight g_candidate_buffer.
+  for (int i = tid; i < kRadix; i += blockDim.x) s_hist2[i] = 0;
+  __syncthreads();
+  if (tau_hi16 != 0) {
+    for (int b = warp * 4 + (lane >> 3); b < kSampleBlocks; b += nwarps * 4) {
+      const int base = b * kBlockFloats + (lane & 7) * 4;
+      const uint32_t k0 = s_keys[base + 0], k1 = s_keys[base + 1];
+      const uint32_t k2 = s_keys[base + 2], k3 = s_keys[base + 3];
+      if ((int)(k0 >> 16) == tau_hi16) hist_inc(&s_hist2[(k0 >> 8) & 0xFF]);
+      if ((int)(k1 >> 16) == tau_hi16) hist_inc(&s_hist2[(k1 >> 8) & 0xFF]);
+      if ((int)(k2 >> 16) == tau_hi16) hist_inc(&s_hist2[(k2 >> 8) & 0xFF]);
+      if ((int)(k3 >> 16) == tau_hi16) hist_inc(&s_hist2[(k3 >> 8) & 0xFF]);
+    }
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist2, s_suffix, lane);
+  __syncthreads();
+  int tau_hi24 = 0;
+  if (tid == 0) {
+    if (tau_hi16 != 0) {
+      if (rem16 > 0) {
+        const int b2 = find_bin(s_suffix, rem16 - 1);
+        tau_hi24 = (tau_hi16 << 8) | (b2 >= 0 ? b2 : 0);
+      } else {
+        // The sampled K-th value lands exactly on a 16-bit bin boundary.
+        // Keep the whole crossing 16-bit bin: threshold it at its low byte 0
+        // instead of falling back to "all keys are candidates".
+        tau_hi24 = tau_hi16 << 8;
+      }
+    }
+    s_tau_hi = tau_hi24;
+  }
+  __syncthreads();
+  tau_hi24 = s_tau_hi;
+  if (tid == 0) dbg[13] = tau_hi24;
+  TOPK_TRACE_END(suffix);
+  TOPK_TRACE_BEGIN(collect);
+
+  const int tau_lo16 = tau_hi16;
+
+  const uint32_t tau_hi_key = (uint32_t)tau_hi24 << 8;
+  const uint32_t tau_lo_key = tau_hi_key;
+
+  // ---- streaming pass ----
+  const int chunk = ((L + num_cta - 1) / num_cta + 3) & ~3;
+  const int st = cta * chunk;
+  const int en = min(st + chunk, L);
+  const float4* rp4 = reinterpret_cast<const float4*>(rp);
+  const int st4 = st >> 2;
+  const int en4 = en >> 2;
+  int local_lo = 0;
+  const int nloop = (en4 > st4) ? ((en4 - st4 + blockDim.x - 1) / blockDim.x) : 0;
+  for (int it = 0; it < nloop; ++it) {
+    const int i = st4 + it * blockDim.x + tid;
+    const bool act = i < en4;
+    const float4 v = act ? rp4[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const uint32_t k0 = ordered_float(v.x), k1 = ordered_float(v.y);
+    const uint32_t k2 = ordered_float(v.z), k3 = ordered_float(v.w);
+    const bool p0 = act && (k0 >= tau_hi_key);
+    const bool p1 = act && (k1 >= tau_hi_key);
+    const bool p2 = act && (k2 >= tau_hi_key);
+    const bool p3 = act && (k3 >= tau_hi_key);
+    const unsigned m = (p0 ? 1u : 0u) | (p1 ? 2u : 0u) |
+                       (p2 ? 4u : 0u) | (p3 ? 8u : 0u);
+    const int cnt = __popc(m);
+    local_lo += cnt;
+    int inc = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int t = __shfl_up_sync(0xffffffffu, inc, off);
+      if (lane >= off) inc += t;
+    }
+    const int warp_total = __shfl_sync(0xffffffffu, inc, 31);
+    int base = 0;
+    int* cursor = (mode == 0) ? g_cursor : &s_pos;
+    if (lane == 31 && warp_total > 0) base = atomicAdd(cursor, warp_total);
+    base = __shfl_sync(0xffffffffu, base, 31);
+    int pos = base + inc - cnt;
+    unsigned long long* dst = (mode == 0) ? scratch : (g_candidate_buffer + (size_t)cta * cap);
+    const int limit = (mode == 0) ? (num_cta * cap) : cap;
+    if (m & 1u) { if (pos < limit) dst[pos] = ((unsigned long long)k0 << 32) | (uint32_t)(i * 4); ++pos; }
+    if (m & 2u) { if (pos < limit) dst[pos] = ((unsigned long long)k1 << 32) | (uint32_t)(i * 4 + 1); ++pos; }
+    if (m & 4u) { if (pos < limit) dst[pos] = ((unsigned long long)k2 << 32) | (uint32_t)(i * 4 + 2); ++pos; }
+    if (m & 8u) { if (pos < limit) dst[pos] = ((unsigned long long)k3 << 32) | (uint32_t)(i * 4 + 3); ++pos; }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    local_lo += __shfl_down_sync(0xffffffffu, local_lo, off);
+  }
+  if (lane == 0) atomicAdd(&s_cnt_lo, local_lo);
+  __syncthreads();
+  TOPK_TRACE_END(collect);
+  TOPK_TRACE_BEGIN(refine);
+
+  if (tid == 0) {
+    cnt_lo[cta] = s_cnt_lo;
+    cnt_hi[cta] = s_cnt_lo;
+    ovf[cta] = (mode == 0) ? 0 : (s_pos > cap);
+  }
+  __syncthreads();
+  if (phase == 1) return;
+  if (tid == 0) {
+    __threadfence();
+    const unsigned long long old = atomicAdd(arrival, arrival_word(s_pos));
+    s_is_last = (arrival_rank(old) == num_ctas - 1);
+  }
+  __syncthreads();
+
+#if ENABLE_HOPPER
+  if constexpr (UseNocRefine) {
+    __shared__ int s_noc_total, s_noc_any_ovf, s_noc_prefix;
+    __shared__ int s_noc_remaining, s_noc_threshold, s_noc_rem3;
+    // All CTAs contribute the coarse scan.  Only the head 8-CTA cluster
+    // refines the candidate g_candidate_buffer; every other cluster exits after its
+    // arrival.  This keeps the NoC refinement in the same launch.
+    auto cluster = cg::this_cluster();
+    const int cluster_id = cta / 8;
+    const int cluster_rank = cluster.block_rank();
+    if (cluster_id != 0) {
+      return;
+    }
+    if (cluster_rank == 0 && tid == 0) {
+      while (arrival_rank(atomicAdd(arrival, 0ULL)) < num_ctas) {
+        __nanosleep(64);
+      }
+      *gout_pos = 0;
+      *gtie_pos = 0;
+      __threadfence();
+    }
+    cluster.sync();
+    __threadfence();
+
+    cluster_radix_noc_body<8>(
+        g_candidate_buffer, cnt_lo, ovf, gout_pos, gtie_pos, out_row, fallback,
+        tau_hi24, K, num_cta, cap, s_hist, s_hist2, s_suffix, s_counts, s_off,
+        &s_noc_total, &s_noc_any_ovf, &s_noc_prefix, &s_noc_remaining,
+        &s_noc_threshold, &s_noc_rem3);
+
+    if (fallback[0]) {
+      if (cluster_rank == 0) {
+        fallback_topk_hist_single_cta(
+            rp, out_row, L, K, s_hist, s_suffix, &s_prefix, &s_remaining,
+            &s_out_pos, &s_tie_pos);
+        if (tid == 0) {
+          fallback[0] = 0;
+          arrival[0] = 0;
+          *gout_pos = 0;
+          *gtie_pos = 0;
+          for (int c = 0; c < num_cta; ++c) {
+            cnt_lo[c] = 0;
+            cnt_hi[c] = 0;
+            ovf[c] = 0;
+          }
+        }
+      }
+      cluster.sync();
+      return;
+    }
+
+    if (cluster_rank == 0) {
+      TOPK_TRACE_END(refine);
+      TOPK_TRACE_END(total);
+      TOPK_TRACE_REPORT("hist_radix", K, L);
+    }
+    if (cluster_rank == 0 && tid == 0) {
+      arrival[0] = 0;
+      *gout_pos = 0;
+      *gtie_pos = 0;
+      for (int c = 0; c < num_cta; ++c) {
+        cnt_lo[c] = 0;
+        cnt_hi[c] = 0;
+        ovf[c] = 0;
+      }
+    }
+    cluster.sync();
+    return;
+  }
+#endif  // ENABLE_HOPPER
+
+  if (!s_is_last) return;
+  __threadfence();
+
+  // ---- last-arrival merge ----
+  __shared__ int s_total_lo, s_total_hi, s_any_ovf;
+  if (tid < num_cta && tid < 512) {
+    s_counts[tid] = min(__ldcg(&cnt_lo[tid]), cap);
+    s_ovf[tid] = __ldcg(&ovf[tid]);
+  }
+  __syncthreads();
+  if (tid == 0) { s_total_lo = 0; s_total_hi = 0; s_any_ovf = 0; }
+  __syncthreads();
+  {
+    const bool in = tid < num_cta && tid < 512;
+    int lo = in ? s_counts[tid] : 0;
+    int ao = (in && s_ovf[tid]) ? 1 : 0;
+    for (int off = 16; off > 0; off >>= 1) {
+      lo += __shfl_down_sync(0xffffffffu, lo, off);
+      ao += __shfl_down_sync(0xffffffffu, ao, off);
+    }
+    if (lane == 0) {
+      atomicAdd(&s_total_lo, lo);
+      atomicAdd(&s_any_ovf, ao);
+    }
+  }
+  __syncthreads();
+  const int total_lo = s_total_lo;
+  const int total_hi = total_lo;
+  const int any_ovf = s_any_ovf;
+  if (any_ovf || total_lo < K || num_cta > 512 ||
+      (mode == 0 && total_lo > num_cta * cap)) {
+    fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                  &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+    if (tid == 0) {
+      fallback[0] = 0;
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+    return;
+  }
+  if (tid == 0) s_use_hi = 1;
+  __syncthreads();
+  const bool use_hi = true;
+  const uint32_t base16 = (uint32_t)tau_hi16;
+  const uint32_t active_key = base16 << 16;
+
+  int total = total_lo;
+  if (mode == 1) {
+    if (tid == 0) {
+      int acc = 0;
+      const int ncs = num_cta < 512 ? num_cta : 512;
+      for (int c = 0; c < ncs; ++c) { s_off[c] = acc; acc += s_counts[c]; }
+      s_off[ncs] = acc;
+      s_total_active = acc;
+    }
+    __syncthreads();
+    total = s_total_active;
+    if (total < K) {
+      fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                    &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+      if (tid == 0) {
+        fallback[0] = 0; arrival[0] = 0;
+        for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+
+    for (int c = warp; c < num_cta; c += nwarps) {
+      const int n = s_counts[c];
+      const int pos = s_off[c];
+      int i = lane << 1;
+      for (; i + 1 < n; i += 64) {
+        const ulonglong2 v = *reinterpret_cast<const ulonglong2*>(
+            &g_candidate_buffer[(size_t)c * cap + i]);
+        scratch[pos + i] = v.x;
+        scratch[pos + i + 1] = v.y;
+      }
+      if ((n & 1) && lane == 0) {
+        scratch[pos + n - 1] = __ldcg(&g_candidate_buffer[(size_t)c * cap + n - 1]);
+      }
+    }
+    __syncthreads();
+  }
+
+  const bool use24 = false;
+  const uint32_t base = use24 ? (uint32_t)tau_hi24 : (uint32_t)tau_hi16;
+  const int delta_shift = use24 ? 8 : 16;
+  for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+  __syncthreads();
+  for (int i = tid; i < total; i += blockDim.x) {
+    const unsigned long long e = scratch[i];
+    const uint32_t key = (uint32_t)(e >> 32);
+    int d = (int)(key >> delta_shift) - (int)base;
+    if (d < 0) continue;
+    if (d >= kRadix) d = kRadix - 1;
+    hist_inc(&s_hist[d]);
+  }
+  __syncthreads();
+  if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+  __syncthreads();
+  int prefix = 0, remaining = 0;
+  if (tid == 0) {
+    const int d = find_bin(s_suffix, K - 1);
+    if (d < 0 || d == kRadix - 1) {
+      dbg[0] = 2; dbg[2] = total; dbg[6] = d; fallback[0] = 1;
+    } else {
+      prefix = (int)base + d;
+      remaining = K - s_suffix[d + 1];
+      s_prefix = prefix;
+      s_remaining = remaining;
+    }
+  }
+  __syncthreads();
+  if (fallback[0]) {
+    fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                  &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+    if (tid == 0) {
+      fallback[0] = 0;
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+    return;
+  }
+  prefix = s_prefix;
+  remaining = s_remaining;
+
+  int rem3 = 0;
+  uint32_t threshold = 0;
+  if (use24) {
+    // Crossing 24-bit prefix: refine the final byte.
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 8) == prefix) hist_inc(&s_hist[key & 0xFF]);
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_lo = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, remaining - 1);
+      if (b < 0) { dbg[0] = 5; dbg[6] = remaining; fallback[0] = 1; }
+      else { byte_lo = b; rem3 = remaining - s_suffix[b + 1]; s_prefix = b; s_remaining = rem3; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                    &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+      if (tid == 0) {
+        fallback[0] = 0;
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_lo = s_prefix;
+    rem3 = s_remaining;
+    threshold = ((uint32_t)prefix << 8) | (uint32_t)byte_lo;
+    dbg[9] = 0;
+    dbg[10] = byte_lo;
+  } else {
+    const int prefix16 = prefix;
+    // Low16 high byte inside the crossing 16-bit prefix.
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 16) == prefix16) hist_inc(&s_hist[(key >> 8) & 0xFF]);
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_hi = 0, rem2 = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, remaining - 1);
+      if (b < 0) { dbg[0] = 4; dbg[6] = remaining; fallback[0] = 1; }
+      else { byte_hi = b; rem2 = remaining - s_suffix[b + 1]; s_prefix = b; s_remaining = rem2; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                    &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+      if (tid == 0) {
+        fallback[0] = 0;
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_hi = s_prefix;
+    rem2 = s_remaining;
+
+    for (int i = tid; i < kRadix; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      if ((int)(key >> 16) == prefix16 && (int)((key >> 8) & 0xFF) == byte_hi) {
+        hist_inc(&s_hist[key & 0xFF]);
+      }
+    }
+    __syncthreads();
+    if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+    __syncthreads();
+    int byte_lo = 0;
+    if (tid == 0) {
+      const int b = find_bin(s_suffix, rem2 - 1);
+      if (b < 0) { dbg[0] = 5; dbg[6] = rem2; fallback[0] = 1; }
+      else { byte_lo = b; rem3 = rem2 - s_suffix[b + 1]; s_prefix = b; s_remaining = rem3; }
+    }
+    __syncthreads();
+    if (fallback[0]) {
+      fallback_topk_hist_single_cta(rp, out_row, L, K, s_hist, s_suffix,
+                                    &s_prefix, &s_remaining, &s_out_pos, &s_tie_pos);
+      if (tid == 0) {
+        fallback[0] = 0;
+        arrival[0] = 0;
+        if (mode == 0) *g_cursor = 0;
+        for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+      }
+      return;
+    }
+    byte_lo = s_prefix;
+    rem3 = s_remaining;
+    threshold = ((uint32_t)prefix16 << 16) |
+                ((uint32_t)byte_hi << 8) | (uint32_t)byte_lo;
+    dbg[9] = byte_hi;
+    dbg[10] = byte_lo;
+  }
+
+  // Output.
+  s_out_pos = 0;
+  s_tie_pos = 0;
+  __syncthreads();
+  for (int i = tid; i < total; i += blockDim.x) {
+    const unsigned long long e = scratch[i];
+    const uint32_t key = (uint32_t)(e >> 32);
+    const uint32_t idx = (uint32_t)e;
+    if (key > threshold) {
+      const int pos = atomicAdd(&s_out_pos, 1);
+      if (pos < K) out_row[pos] = (int)idx;
+    } else if (key == threshold) {
+      const int tie = atomicAdd(&s_tie_pos, 1);
+      if (tie < rem3) {
+        const int pos = atomicAdd(&s_out_pos, 1);
+        if (pos < K) out_row[pos] = (int)idx;
+      }
+    }
+  }
+  __syncthreads();
+  TOPK_TRACE_END(refine);
+  TOPK_TRACE_END(total);
+  TOPK_TRACE_REPORT("hist_radix", K, L);
+  if (tid == 0) {
+    dbg[0] = tau_hi16; dbg[1] = tau_lo16;
+    dbg[2] = total_lo; dbg[3] = total_hi;
+    dbg[4] = 1; dbg[5] = prefix;
+    dbg[6] = rem3; dbg[7] = s_out_pos; dbg[8] = s_tie_pos;
+    dbg[11] = (int)threshold; dbg[12] = total;
+    if (!diagnostics) {
+      arrival[0] = 0;
+      if (mode == 0) *g_cursor = 0;
+      for (int c = 0; c < num_cta; ++c) { cnt_lo[c] = 0; cnt_hi[c] = 0; ovf[c] = 0; }
+    }
+  }
+}
+
+void run_hist_radix(const at::Tensor& scores, at::Tensor& out,
+         const std::vector<at::Tensor>& workspace,
+         int64_t diagnostics, int64_t phase, int64_t split_kv, int64_t K,
+         int64_t num_cta, int64_t cap, int64_t sample_step, int64_t block) {
+  TORCH_CHECK(workspace.size() >= 16,
+              "hist/radix workspace needs at least 16 tensors");
+  const int L = static_cast<int>(scores.size(1));
+  const int B = static_cast<int>(scores.size(0));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  HistRadixWorkspace ws{
+      reinterpret_cast<unsigned long long*>(workspace[0].data_ptr<int64_t>()),
+      workspace[1].data_ptr<int>(),
+      workspace[2].data_ptr<int>(),
+      workspace[3].data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(workspace[4].data_ptr<int64_t>()),
+      workspace[5].data_ptr<int>(),
+      workspace[6].data_ptr<int>(),
+      reinterpret_cast<unsigned long long*>(workspace[7].data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(workspace[8].data_ptr<int64_t>()),
+      workspace[9].data_ptr<int>(),
+      workspace[14].data_ptr<int>(),
+      workspace[15].data_ptr<int>(),
+  };
+
+  static bool attr_set = false;
+  if (!attr_set) {
+    cudaFuncSetAttribute(topk_kernel_hist_radix<false>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kSampleFloats * 4);
+#if ENABLE_HOPPER && TOPK_HIST_NOC
+    cudaFuncSetAttribute(topk_kernel_hist_radix<true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kSampleFloats * 4);
+#endif
+    attr_set = true;
+  }
+
+  // The fallback word is sticky across launches when the caller disables host
+  // validation; clear it before every launch so a previous failure cannot
+  // short-circuit this one.
+  cudaMemsetAsync(ws.fallback, 0, B * sizeof(int), stream);
+
+  // TOPK_HIST_NOC is resolved by the Python JIT layer (auto/0/1) so only a
+  // selected path is compiled.  phase/geometry remain runtime guards because
+  // the same launcher serves the phase-1 benchmark path.
+  bool use_noc_refine = false;
+#if ENABLE_HOPPER && TOPK_HIST_NOC
+  // The fused helper is instantiated for an 8-CTA head cluster.  Other
+  // split_kv values use the exact per-row last-CTA refine.
+  use_noc_refine = phase == 0 && split_kv == 8 &&
+                   num_cta >= split_kv && (num_cta % split_kv) == 0;
+#endif
+  const int nc_launch = use_noc_refine
+      ? (static_cast<int>(num_cta) / static_cast<int>(split_kv)) * static_cast<int>(split_kv)
+      : static_cast<int>(num_cta);
+  if (use_noc_refine) {
+    cudaMemsetAsync(ws.arrival, 0, B * sizeof(unsigned long long), stream);
+#if ENABLE_HOPPER && TOPK_HIST_NOC
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(nc_launch, B, 1);
+    cfg.blockDim = dim3(static_cast<int>(block), 1, 1);
+    cfg.dynamicSmemBytes = kSampleFloats * 4;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim = {8, 1, 1};
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(
+        &cfg, topk_kernel_hist_radix<true>,
+        scores.data_ptr<float>(), out.data_ptr<int>(), ws,
+        static_cast<int>(diagnostics), static_cast<int>(phase), 1,
+        static_cast<int>(split_kv), L,
+        static_cast<int>(K), nc_launch, static_cast<int>(cap),
+        static_cast<int>(sample_step));
+#endif
+  } else {
+    const int mode = (B > 1 || phase != 0) ? 1 : 0;
+    topk_kernel_hist_radix<false>
+        <<<dim3(nc_launch, B, 1), static_cast<int>(block),
+           kSampleFloats * 4, stream>>>(
+        scores.data_ptr<float>(), out.data_ptr<int>(), ws,
+        static_cast<int>(diagnostics), static_cast<int>(phase), mode,
+        static_cast<int>(split_kv), L, static_cast<int>(K), nc_launch,
+        static_cast<int>(cap), static_cast<int>(sample_step));
+  }
+  const cudaError_t err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "hist16 launch: ", cudaGetErrorString(err));
+}
+
+template <int CTAS>
+__device__ __forceinline__ void sync_ctas() {
+  if constexpr (CTAS == 1) {
+    __syncthreads();
+  } else {
+    cg::this_cluster().sync();
+  }
+}
+
+template <int CTAS>
+__global__ void topk_kernel_cluster_radix_refine(
+    const unsigned long long* __restrict__ g_candidate_buffer,
+    const int* __restrict__ cnt_lo,
+    const int* __restrict__ ovf,
+    unsigned long long* __restrict__ scratch,
+    int* __restrict__ goff,
+    int* __restrict__ gtotal,
+    int* __restrict__ mhist,
+    int* __restrict__ mctl,
+    int* __restrict__ gout_pos,
+    int* __restrict__ gtie_pos,
+    int* __restrict__ out,
+    int* __restrict__ fallback,
+    int K, int num_cta, int cap) {
+  __shared__ int s_hist[kRadix], s_suffix[kRadix + 1];
+  __shared__ int s_counts[512], s_ovf[512], s_off[513];
+  const int cta = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nwarps = blockDim.x >> 5;
+
+  if (cta == 0) {
+    if (tid == 0) {
+      mctl[0] = 0; mctl[1] = 0; mctl[2] = 1; mctl[3] = 1;
+      gtotal[0] = 0; gtotal[1] = 0; gtotal[2] = 0;
+      *gout_pos = 0; *gtie_pos = 0;
+    }
+    if (tid < num_cta && tid < 512) {
+      s_counts[tid] = min(__ldcg(&cnt_lo[tid]), cap);
+      s_ovf[tid] = __ldcg(&ovf[tid]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int total = 0, ao = 0;
+      const int ncs = num_cta < 512 ? num_cta : 512;
+      for (int c = 0; c < ncs; ++c) { total += s_counts[c]; ao |= s_ovf[c]; }
+      int acc = 0;
+      for (int c = 0; c < ncs; ++c) { s_off[c] = acc; acc += s_counts[c]; }
+      s_off[ncs] = acc;
+      for (int c = 0; c < ncs; ++c) goff[c] = s_off[c];
+      goff[ncs] = acc;
+      gtotal[0] = acc;
+      gtotal[1] = total;
+      gtotal[2] = ao;
+      __threadfence();
+    }
+  }
+  sync_ctas<CTAS>();
+  __threadfence();
+  const int total = gtotal[0];
+  const int total_lo = gtotal[1];
+  const int any_ovf = gtotal[2];
+  if (any_ovf || total < K || total_lo < K || num_cta > 512) {
+    if (cta == 0 && tid == 0) fallback[0] = 1;
+    sync_ctas<CTAS>();
+    return;
+  }
+
+  for (int c = cta + CTAS * warp; c < num_cta; c += CTAS * nwarps) {
+    const int n = min(__ldcg(&cnt_lo[c]), cap);
+    const int pos = __ldcg(&goff[c]);
+    int i = lane << 1;
+    for (; i + 1 < n; i += 64) {
+      const ulonglong2 v = *reinterpret_cast<const ulonglong2*>(
+          &g_candidate_buffer[(size_t)c * cap + i]);
+      scratch[pos + i] = v.x;
+      scratch[pos + i + 1] = v.y;
+    }
+    if ((n & 1) && lane == 0) {
+      scratch[pos + n - 1] = __ldcg(&g_candidate_buffer[(size_t)c * cap + n - 1]);
+    }
+  }
+  sync_ctas<CTAS>();
+  __threadfence();
+
+  int prefix = 0, prefix16 = 0, prefix24 = 0;
+  int remaining = 0, rem2 = 0, rem3 = 0;
+  for (int pass = 0; pass < 4; ++pass) {
+    for (int b = tid; b < kRadix; b += blockDim.x) s_hist[b] = 0;
+    __syncthreads();
+    const int shift = 24 - 8 * pass;
+    for (int i = cta * blockDim.x + tid; i < total; i += CTAS * blockDim.x) {
+      const unsigned long long e = scratch[i];
+      const uint32_t key = (uint32_t)(e >> 32);
+      bool match = true;
+      if (pass == 1) match = ((key >> 24) == (uint32_t)prefix);
+      else if (pass == 2) match = ((key >> 16) == (uint32_t)prefix16);
+      else if (pass == 3) match = ((key >> 8) == (uint32_t)prefix24);
+      if (match) hist_inc(&s_hist[(key >> shift) & 0xFF]);
+    }
+    __syncthreads();
+    for (int b = tid; b < kRadix; b += blockDim.x) mhist[cta * kRadix + b] = s_hist[b];
+    __threadfence();
+    sync_ctas<CTAS>();
+    if (cta == 0) {
+      for (int b = tid; b < kRadix; b += blockDim.x) {
+        int s = 0;
+#pragma unroll
+        for (int r = 0; r < CTAS; ++r) s += mhist[r * kRadix + b];
+        s_hist[b] = s;
+      }
+      __syncthreads();
+      if (warp == 0) warp_suffix_sum_256(s_hist, s_suffix, lane);
+      __syncthreads();
+      if (tid == 0) {
+        if (mctl[3]) {
+          const int target = (pass == 0 ? K : (pass == 1 ? remaining : (pass == 2 ? rem2 : rem3))) - 1;
+          const int b = find_bin(s_suffix, target);
+          if (b < 0) {
+            mctl[3] = 0;
+          } else {
+            mctl[0] = b;
+            mctl[1] = (pass == 0 ? K : (pass == 1 ? remaining : (pass == 2 ? rem2 : rem3))) - s_suffix[b + 1];
+            mctl[2] = 1;
+          }
+        }
+        __threadfence();
+      }
+    }
+    sync_ctas<CTAS>();
+    __threadfence();
+    if (!mctl[3]) continue;
+    const int b = mctl[0];
+    if (pass == 0) { prefix = b; remaining = mctl[1]; }
+    else if (pass == 1) { prefix16 = (prefix << 8) | b; rem2 = mctl[1]; }
+    else if (pass == 2) { prefix24 = (prefix16 << 8) | b; rem3 = mctl[1]; }
+    else if (pass == 3) { rem3 = mctl[1]; }
+  }
+  if (!mctl[3]) {
+    if (cta == 0 && tid == 0) fallback[0] = 1;
+    sync_ctas<CTAS>();
+    return;
+  }
+  const uint32_t threshold = ((uint32_t)prefix24 << 8) | (uint32_t)mctl[0];
+  const int tie_need = rem3;
+
+  for (int base_i = cta * blockDim.x; base_i < total; base_i += CTAS * blockDim.x) {
+    const int i = base_i + tid;
+    const bool act = i < total;
+    const unsigned long long e = act ? scratch[i] : 0ULL;
+    const uint32_t key = (uint32_t)(e >> 32);
+    const uint32_t idx = (uint32_t)e;
+    const bool gt = act && key > threshold;
+    const unsigned mask = __ballot_sync(0xffffffffu, gt);
+    if (mask != 0) {
+      const int leader = __ffs(mask) - 1;
+      int base = 0;
+      if (lane == leader) base = atomicAdd(gout_pos, __popc(mask));
+      base = __shfl_sync(0xffffffffu, base, leader);
+      if (gt) {
+        const int pos = base + __popc(mask & ((1u << lane) - 1u));
+        if (pos < K) out[pos] = (int)idx;
+      }
+    }
+    const bool eq = act && key == threshold;
+    const unsigned mask_eq = __ballot_sync(0xffffffffu, eq);
+    if (mask_eq != 0) {
+      const int leader = __ffs(mask_eq) - 1;
+      int base = 0;
+      if (lane == leader) base = atomicAdd(gtie_pos, __popc(mask_eq));
+      base = __shfl_sync(0xffffffffu, base, leader);
+      if (eq) {
+        const int tie = base + __popc(mask_eq & ((1u << lane) - 1u));
+        if (tie < tie_need) {
+          const int pos = atomicAdd(gout_pos, 1);
+          if (pos < K) out[pos] = (int)idx;
+        }
+      }
+    }
+  }
+  sync_ctas<CTAS>();
+  if (cta == 0 && tid == 0 && *gout_pos != K) fallback[0] = 1;
+  sync_ctas<CTAS>();
+}
+
+// Single-cluster exact refine for the 24-bit histogram g_candidate_buffer: one NoC all-gather
+// per radix round, no CTA0 serial sum, no scratch compaction.
+template <int CTAS>
+__global__ void topk_kernel_cluster_radix_noc(
+    const unsigned long long* __restrict__ g_candidate_buffer,
+    const int* __restrict__ cnt_lo,
+    const int* __restrict__ ovf,
+    int* __restrict__ gout_pos,
+    int* __restrict__ gtie_pos,
+    int* __restrict__ out,
+    int* __restrict__ fallback,
+    const int* __restrict__ tau_ptr, int K, int num_cta, int cap) {
+  __shared__ int s_hist[kRadix], s_hist2[kRadix], s_suffix[kRadix + 1];
+  __shared__ int s_counts[512], s_off[513];
+  __shared__ int s_total, s_any_ovf, s_prefix, s_remaining, s_threshold, s_rem3;
+  const int tau_hi24 = tau_ptr ? __ldcg(tau_ptr) : 0;
+  cluster_radix_noc_body<CTAS>(
+      g_candidate_buffer, cnt_lo, ovf, gout_pos, gtie_pos, out, fallback,
+      tau_hi24, K, num_cta, cap, s_hist, s_hist2, s_suffix, s_counts, s_off,
+      &s_total, &s_any_ovf, &s_prefix, &s_remaining,
+      &s_threshold, &s_rem3);
+}
+
+void run_cluster_radix(
+    torch::Tensor scores, torch::Tensor out, torch::Tensor g_candidate_buffer,
+    torch::Tensor cnt_lo, torch::Tensor cnt_hi, torch::Tensor ovf,
+    torch::Tensor arrival, torch::Tensor fallback, torch::Tensor dbg,
+    torch::Tensor scratch, torch::Tensor trace, torch::Tensor g_cursor,
+    torch::Tensor goff, torch::Tensor gtotal, torch::Tensor mhist,
+    torch::Tensor mctl, torch::Tensor gout_pos, torch::Tensor gtie_pos,
+    int64_t K, int64_t num_cta, int64_t cap, int64_t sample_step, int64_t block,
+    int64_t refine_ctas) {
+  const int L = static_cast<int>(scores.size(1));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  std::vector<at::Tensor> hist_ws{
+      g_candidate_buffer, cnt_lo, cnt_hi, ovf, arrival, fallback, dbg, scratch,
+      trace, g_cursor, goff, gtotal, mhist, mctl, gout_pos, gtie_pos,
+  };
+  run_hist_radix(scores, out, hist_ws, 0, 1, 1, K, num_cta, cap, sample_step, block);
+  cudaError_t err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "hist phase1 launch: ", cudaGetErrorString(err));
+
+  const auto sptr = reinterpret_cast<const unsigned long long*>(g_candidate_buffer.data_ptr<int64_t>());
+  const auto cptr = cnt_lo.data_ptr<int>();
+  const auto optr = ovf.data_ptr<int>();
+  const auto scr = reinterpret_cast<unsigned long long*>(scratch.data_ptr<int64_t>());
+  const auto goptr = goff.data_ptr<int>();
+  const auto gtptr = gtotal.data_ptr<int>();
+  const auto mhptr = mhist.data_ptr<int>();
+  const auto mcptr = mctl.data_ptr<int>();
+  const auto gpptr = gout_pos.data_ptr<int>();
+  const auto tgptr = gtie_pos.data_ptr<int>();
+  const auto outptr = out.data_ptr<int>();
+  const auto fbptr = fallback.data_ptr<int>();
+
+  if (refine_ctas == 1) {
+    topk_kernel_cluster_radix_refine<1><<<1, 1024, 0, stream>>>(
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)num_cta, (int)cap);
+    err = cudaGetLastError();
+  } else if (refine_ctas == 4) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(4, 1, 1);
+    cfg.blockDim = dim3(1024, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim = {4, 1, 1};
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    err = cudaLaunchKernelEx(
+        &cfg, topk_kernel_cluster_radix_refine<4>,
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)num_cta, (int)cap);
+  } else if (refine_ctas == 8) {
+    cudaMemsetAsync(gpptr, 0, sizeof(int), stream);
+    cudaMemsetAsync(tgptr, 0, sizeof(int), stream);
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(8, 1, 1);
+    cfg.blockDim = dim3(1024, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim = {8, 1, 1};
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    err = cudaLaunchKernelEx(
+        &cfg, topk_kernel_cluster_radix_noc<8>,
+        sptr, cptr, optr, gpptr, tgptr, outptr, fbptr,
+        dbg.data_ptr<int>() + 13, (int)K, (int)num_cta, (int)cap);
+  } else {
+    TORCH_CHECK(false, "refine_ctas must be 1, 4 or 8");
+  }
+  TORCH_CHECK(err == cudaSuccess, "hist refine launch: ", cudaGetErrorString(err));
+  err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "hist refine kernel: ", cudaGetErrorString(err));
+}
+
+}  // namespace topk_hist_radix
+
+// Single public entry point.  `workspace` is the caller-owned global-HBM
+// scratch list; its layout depends on the mode:
+//   0: default/fallback / native small-k (workspace unused)
+//   1: histogram/radix          (10 tensors)
+//   2: histogram/radix + refine (16 tensors)
+//   3: sampled multi-cluster    (9 tensors)
+bool fast_topk_interface(
+    const at::Tensor& score,
+    at::Tensor& indices,
+    std::optional<at::Tensor> values_opt,
+    const at::Tensor& lengths,
+    std::optional<at::Tensor> row_starts_opt,
+    bool sort_output,
+    bool small_k_fb,
+    int64_t backend,
+    int64_t diagnostics,
+    int64_t phase,
+    int64_t split_kv,
+    int64_t refine_cta_count,
+    int64_t num_cta,
+    int64_t candidate_cap,
+    int64_t sample_step,
+    int64_t block,
+    int64_t stride,
+    int64_t margin,
+    std::vector<at::Tensor> workspace) {
+  CHECK_CUDA(score);
+  CHECK_CUDA(indices);
+
+  if (backend == 0) {
+    return fast_topk_default_impl(score, indices, values_opt, lengths,
+                                 row_starts_opt, sort_output, small_k_fb);
+  }
+
+  const int K = static_cast<int>(indices.size(1));
+  if (backend == 1) {
+    TORCH_CHECK(workspace.size() >= 16,
+                "fast_topk hist/radix workspace needs at least 16 tensors");
+    topk_hist_radix::run_hist_radix(
+        score, indices, workspace,
+        diagnostics, phase, split_kv, K, num_cta, candidate_cap, sample_step, block);
+    return false;
+  }
+
+  if (backend == 2) {
+    TORCH_CHECK(workspace.size() >= 16,
+                "fast_topk cluster/radix workspace needs at least 16 tensors");
+    topk_hist_radix::run_cluster_radix(
+        score, indices,
+        workspace[0], workspace[1], workspace[2], workspace[3],
+        workspace[4], workspace[5], workspace[6], workspace[7],
+        workspace[8], workspace[9], workspace[10], workspace[11],
+        workspace[12], workspace[13], workspace[14], workspace[15],
+        K, num_cta, candidate_cap, sample_step, block, refine_cta_count);
+    return false;
+  }
+
+  if (backend == 3) {
+    TORCH_CHECK(workspace.size() >= 9,
+                "fast_topk sampled workspace needs at least 9 tensors");
+    fast_topk_v3_multi_cluster_interface(
+        score, indices,
+        workspace[0], workspace[1], workspace[2], workspace[3],
+        workspace[4], workspace[5], workspace[6], workspace[7],
+        workspace[8],
+        K, split_kv, num_cta, candidate_cap, stride, margin);
+    return false;
+  }
+
+  TORCH_CHECK(false, "fast_topk backend must be 0..3");
+  return false;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fast_topk", &fast_topk_interface, "fast_topk");
   m.def("fast_topk_transform_fused", &fast_topk_transform_interface, "fast_topk_transform");
