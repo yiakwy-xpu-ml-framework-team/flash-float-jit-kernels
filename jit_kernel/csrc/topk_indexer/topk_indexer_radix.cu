@@ -2401,6 +2401,11 @@ constexpr int kRadix = 256;
 #define TOPK_HEAD_REDUCE_ALLGATHER 1
 #endif
 
+// Experimental A/B: enable PDL between the two launches of backend 2.
+#ifndef TOPK_CLUSTER_PDL
+#define TOPK_CLUSTER_PDL 0
+#endif
+
 constexpr int kSampleBlocks = 128;
 constexpr int kBlockFloats = 32;
 constexpr int kSampleFloats = kSampleBlocks * kBlockFloats;
@@ -2908,9 +2913,21 @@ __global__ void topk_kernel_hist_radix(
     cnt_lo[cta] = s_cnt_lo;
     cnt_hi[cta] = s_cnt_lo;
     ovf[cta] = (mode == 0) ? 0 : (s_pos > cap);
+#if TOPK_CLUSTER_PDL
+    if (phase == 1 && cta == 0) {
+      *gout_pos = 0;
+      *gtie_pos = 0;
+    }
+#endif
   }
   __syncthreads();
-  if (phase == 1) return;
+  if (phase == 1) {
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __threadfence();
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
   if (tid == 0) {
     __threadfence();
     const unsigned long long old = atomicAdd(arrival, arrival_word(s_pos));
@@ -3386,6 +3403,10 @@ __global__ void topk_kernel_cluster_radix_refine(
   const int warp = tid >> 5;
   const int nwarps = blockDim.x >> 5;
 
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+
   if (cta == 0) {
     if (tid == 0) {
       mctl[0] = 0; mctl[1] = 0; mctl[2] = 1; mctl[3] = 1;
@@ -3555,6 +3576,9 @@ __global__ void topk_kernel_cluster_radix_noc(
   __shared__ int s_hist[kRadix], s_hist2[kRadix], s_suffix[kRadix + 1];
   __shared__ int s_counts[512], s_off[513];
   __shared__ int s_total, s_any_ovf, s_prefix, s_remaining, s_threshold, s_rem3;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int tau_hi24 = tau_ptr ? __ldcg(tau_ptr) : 0;
   cluster_radix_noc_body<CTAS>(
       g_candidate_buffer, cnt_lo, ovf, gout_pos, gtie_pos, out, fallback,
@@ -3607,38 +3631,69 @@ void run_cluster_radix(
   const auto fbptr = fallback.data_ptr<int>();
 
   if (refine_ctas == 1) {
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(1, 1, 1);
+    cfg.blockDim = dim3(1024, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute at[1] = {};
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    err = cudaLaunchKernelEx(
+        &cfg, topk_kernel_cluster_radix_refine<1>,
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)num_cta, (int)cap);
+#else
     topk_kernel_cluster_radix_refine<1><<<1, 1024, 0, stream>>>(
         sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
         outptr, fbptr, (int)K, (int)num_cta, (int)cap);
     err = cudaGetLastError();
+#endif
   } else if (refine_ctas == 4) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(4, 1, 1);
     cfg.blockDim = dim3(1024, 1, 1);
     cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
-    cudaLaunchAttribute at[1];
+    cudaLaunchAttribute at[2] = {};
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim = {4, 1, 1};
+    int num_attrs = 1;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    num_attrs = 2;
+#endif
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = num_attrs;
     err = cudaLaunchKernelEx(
         &cfg, topk_kernel_cluster_radix_refine<4>,
         sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
         outptr, fbptr, (int)K, (int)num_cta, (int)cap);
   } else if (refine_ctas == 8) {
+#if !TOPK_CLUSTER_PDL
     cudaMemsetAsync(gpptr, 0, sizeof(int), stream);
     cudaMemsetAsync(tgptr, 0, sizeof(int), stream);
+#endif
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(8, 1, 1);
     cfg.blockDim = dim3(1024, 1, 1);
     cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
-    cudaLaunchAttribute at[1];
+    cudaLaunchAttribute at[2] = {};
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim = {8, 1, 1};
+    int num_attrs = 1;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    num_attrs = 2;
+#endif
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = num_attrs;
     err = cudaLaunchKernelEx(
         &cfg, topk_kernel_cluster_radix_noc<8>,
         sptr, cptr, optr, gpptr, tgptr, outptr, fbptr,

@@ -179,6 +179,7 @@ _HEAD_REDUCE_ALLGATHER = int(
 # SAMPLE_TOPK=0 selects the exact non-sampled split-KV/full-histogram path for
 # A/B and profiling.
 _SAMPLE_TOPK = int(os.environ.get("FLASH_FLOAT_TOPK_SAMPLE_TOPK", "1") != "0")
+_CLUSTER_PDL = int(os.environ.get("FLASH_FLOAT_TOPK_CLUSTER_PDL", "0") != "0")
 _MULTI_CLUSTER_BINS = int(os.environ.get("FLASH_FLOAT_TOPK_MULTI_CLUSTER_BINS", "4096"))
 if _MULTI_CLUSTER_BINS != 4096:
     raise ValueError("FLASH_FLOAT_TOPK_MULTI_CLUSTER_BINS=256 failed exactness probing; use 4096")
@@ -383,11 +384,13 @@ def _multi_cluster_module():
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", _cuda_arch_list())
     from torch.utils.cpp_extension import load as load_jit
 
+    cluster_pdl_tag = "_pdl1" if _CLUSTER_PDL else ""
+    cluster_pdl_flags = ["-DTOPK_CLUSTER_PDL=1"] if _CLUSTER_PDL else []
     return load_jit(
-        name=f"topk_indexer_sampled_noc{_HIST_NOC}_red{_HEAD_REDUCE_ALLGATHER}_s{_SAMPLE_TOPK}_b{_MULTI_CLUSTER_BINS}_{_SOURCE_HASH_TAG}",
+        name=f"topk_indexer_sampled_noc{_HIST_NOC}_red{_HEAD_REDUCE_ALLGATHER}_s{_SAMPLE_TOPK}_b{_MULTI_CLUSTER_BINS}_{_SOURCE_HASH_TAG}{cluster_pdl_tag}",
         sources=[str(_MULTI_CLUSTER_SOURCE)],
         extra_cflags=["-O3", f"-I{KERNEL_PATH / 'csrc' / 'topk_indexer'}"],
-        extra_cuda_cflags=common_cuda_flags + [f"-arch=sm_{arch}"],
+        extra_cuda_cflags=common_cuda_flags + [f"-arch=sm_{arch}"] + cluster_pdl_flags,
         verbose=False,
     )
 
@@ -576,7 +579,7 @@ def _fast_topk_v3_multi_cluster(
 
 
 class _HistRadixFallback(RuntimeError):
-    """The 16-bit histogram candidate set cannot guarantee an exact top-K."""
+    """The sampled candidate set cannot guarantee an exact top-K."""
 
 
 _HIST_RADIX_WORKSPACES: dict[tuple[int, int, int, int, int], dict[str, torch.Tensor]] = {}
@@ -637,10 +640,12 @@ def _fast_topk_hist_radix(
     diagnostics: int = 0,
     validate: bool = True,
 ) -> torch.Tensor:
-    """16-bit histogram/radix.
+    """Sampled 24-bit histogram/radix.
 
-    One CTA-per-SM kernel.  On sm90+ the candidate refine can run in the head
-    8-CTA cluster via NoC, fused into the same launch:
+    One CTA-per-SM kernel.  Each CTA samples a 24-bit cutoff, scans its chunk
+    to collect candidates, and the last-arriving CTA runs the exact refine in
+    the same launch.  On sm90+ the candidate refine can instead run in the head
+    8-CTA cluster via NoC:
     ``FLASH_FLOAT_TOPK_HIST_NOC=auto|0|1`` (auto enables it on >64-SM parts and
     keeps the single-CTA refine on GB10).
     """
@@ -717,9 +722,10 @@ def _fast_topk_cluster_radix(
     """Histogram Phase 1 + plain/cluster exact refine Phase 2.
 
     ``refine_ctas=1`` is a plain 1-CTA refine (works everywhere and is used for
-    local correctness probing).  ``refine_ctas=4`` is the 4-CTA cluster/NoC
-    refine for a host that can co-schedule four CTAs.  ``refine_ctas=8`` uses
-    one DSMEM all-gather per radix round in a single 8-CTA cluster.
+    local correctness probing).  ``refine_ctas=4`` is a 4-CTA cluster refine
+    with a cluster barrier and global ``mhist`` reduction (no NoC) for a host
+    that can co-schedule four CTAs.  ``refine_ctas=8`` uses one DSMEM all-gather
+    per radix round in a single 8-CTA cluster.
     """
     if score.dim() != 2 or not score.is_cuda or score.dtype is not torch.float32:
         raise TypeError("_fast_topk_cluster_radix requires a 2-D CUDA float32 score")
