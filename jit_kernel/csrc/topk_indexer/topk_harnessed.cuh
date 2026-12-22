@@ -456,6 +456,7 @@ __global__ __launch_bounds__(kThreadsPerBlock)  // topk (harnessed)
   }
 }
 
+#if ENABLE_HOPPER
 template <int TopK>
 __global__ __launch_bounds__(kThreadsPerBlock) void topk_kernel_harnessed_v2(
     const FastTopKParams params, int* g_scratch, bool use_split_kv) {
@@ -478,3 +479,4 @@ __global__ __launch_bounds__(kThreadsPerBlock) void topk_kernel_harnessed_v2(
   return topk_split_kv_v2::fast_topk_hist_phase<TopK, true>(
       score, indice, row_start, length, TopK, row_scratch);
 }
+#endif  // ENABLE_HOPPER

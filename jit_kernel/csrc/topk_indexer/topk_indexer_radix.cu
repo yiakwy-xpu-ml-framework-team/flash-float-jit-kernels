@@ -126,6 +126,10 @@ static inline int device_sm_count() {
 
 // Hopper can opt into 16-CTA clusters; GB10 (sm121) is limited to 8.
 static inline int device_max_cluster_dim() {
+#if defined(__HIP_PLATFORM_AMD__)
+  // HIP/ROCm has no thread-block clusters; the CUDA-only paths are compiled out.
+  return 8;
+#else
   static const int value = [] {
     int device = 0;
     cudaDeviceProp prop{};
@@ -136,6 +140,7 @@ static inline int device_max_cluster_dim() {
     return prop.major >= 12 ? 8 : 16;
   }();
   return value;
+#endif  // defined(__HIP_PLATFORM_AMD__)
 }
 
 // v2 split geometry: one 8-CTA cluster per group of 8 SMs, so the launch uses
@@ -1862,6 +1867,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(fast_topk_interface, fast_topk_default_tvm_interfa
 #endif  // USE_TVM_FFI
 
 
+#if !defined(__HIP_PLATFORM_AMD__)
 namespace multi_cluster {
 #ifndef MULTI_CLUSTER_BINS
 #define MULTI_CLUSTER_BINS 4096
@@ -2060,6 +2066,7 @@ __global__ void topk_kernel_multi_cluster(const float* __restrict__ scores,int L
   if(cta==0){for(int i=tid;i<num_clusters;i+=blockDim.x) lcount[i]=0;}
 }
 } // namespace
+#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 #if !defined(USE_TVM_FFI)
 bool fast_topk_default_impl(
@@ -2337,7 +2344,21 @@ void fast_topk_transform_ragged_interface(
 }
 
 #include <torch/extension.h>
-std::vector<torch::Tensor> fast_topk_v3_multi_cluster_interface(torch::Tensor scores,torch::Tensor out,torch::Tensor lhist,torch::Tensor lthr,torch::Tensor lcount,torch::Tensor cval,torch::Tensor cidx,torch::Tensor done,torch::Tensor fallback,torch::Tensor mhist,torch::Tensor mctl,int64_t K,int64_t split_kv,int64_t num_clusters,int64_t cap,int64_t stride,int64_t margin){
+#if !defined(__HIP_PLATFORM_AMD__)
+std::vector<torch::Tensor> fast_topk_v3_multi_cluster_interface(
+    torch::Tensor scores, torch::Tensor out,
+    const std::vector<at::Tensor>& workspace,
+    int64_t K, int64_t split_kv, int64_t num_clusters, int64_t cap,
+    int64_t stride, int64_t margin) {
+  const at::Tensor& lhist = workspace[0];
+  const at::Tensor& lthr = workspace[1];
+  const at::Tensor& lcount = workspace[2];
+  const at::Tensor& cval = workspace[3];
+  const at::Tensor& cidx = workspace[4];
+  const at::Tensor& done = workspace[5];
+  const at::Tensor& fallback = workspace[6];
+  const at::Tensor& mhist = workspace[7];
+  const at::Tensor& mctl = workspace[8];
   int L=scores.size(1), B=scores.size(0); int ks=(int)((K*margin+stride-1)/stride);
   const int max_cluster_dim = device_max_cluster_dim();
   TORCH_CHECK(split_kv > 0 && split_kv <= max_cluster_dim,
@@ -2378,6 +2399,11 @@ constexpr int kRadix = 256;
 // 0 = original rank0 reduce + broadcast.  Set by the JIT flag of the same name.
 #ifndef TOPK_HEAD_REDUCE_ALLGATHER
 #define TOPK_HEAD_REDUCE_ALLGATHER 1
+#endif
+
+// Experimental A/B: enable PDL between the two launches of backend 2.
+#ifndef TOPK_CLUSTER_PDL
+#define TOPK_CLUSTER_PDL 0
 #endif
 
 constexpr int kSampleBlocks = 128;
@@ -2887,9 +2913,21 @@ __global__ void topk_kernel_hist_radix(
     cnt_lo[cta] = s_cnt_lo;
     cnt_hi[cta] = s_cnt_lo;
     ovf[cta] = (mode == 0) ? 0 : (s_pos > cap);
+#if TOPK_CLUSTER_PDL
+    if (phase == 1 && cta == 0) {
+      *gout_pos = 0;
+      *gtie_pos = 0;
+    }
+#endif
   }
   __syncthreads();
-  if (phase == 1) return;
+  if (phase == 1) {
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __threadfence();
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
   if (tid == 0) {
     __threadfence();
     const unsigned long long old = atomicAdd(arrival, arrival_word(s_pos));
@@ -3365,6 +3403,10 @@ __global__ void topk_kernel_cluster_radix_refine(
   const int warp = tid >> 5;
   const int nwarps = blockDim.x >> 5;
 
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+
   if (cta == 0) {
     if (tid == 0) {
       mctl[0] = 0; mctl[1] = 0; mctl[2] = 1; mctl[3] = 1;
@@ -3534,6 +3576,9 @@ __global__ void topk_kernel_cluster_radix_noc(
   __shared__ int s_hist[kRadix], s_hist2[kRadix], s_suffix[kRadix + 1];
   __shared__ int s_counts[512], s_off[513];
   __shared__ int s_total, s_any_ovf, s_prefix, s_remaining, s_threshold, s_rem3;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
   const int tau_hi24 = tau_ptr ? __ldcg(tau_ptr) : 0;
   cluster_radix_noc_body<CTAS>(
       g_candidate_buffer, cnt_lo, ovf, gout_pos, gtie_pos, out, fallback,
@@ -3543,21 +3588,32 @@ __global__ void topk_kernel_cluster_radix_noc(
 }
 
 void run_cluster_radix(
-    torch::Tensor scores, torch::Tensor out, torch::Tensor g_candidate_buffer,
-    torch::Tensor cnt_lo, torch::Tensor cnt_hi, torch::Tensor ovf,
-    torch::Tensor arrival, torch::Tensor fallback, torch::Tensor dbg,
-    torch::Tensor scratch, torch::Tensor trace, torch::Tensor g_cursor,
-    torch::Tensor goff, torch::Tensor gtotal, torch::Tensor mhist,
-    torch::Tensor mctl, torch::Tensor gout_pos, torch::Tensor gtie_pos,
+    torch::Tensor scores, torch::Tensor out,
+    const std::vector<at::Tensor>& workspace,
     int64_t K, int64_t num_cta, int64_t cap, int64_t sample_step, int64_t block,
     int64_t refine_ctas) {
+  const at::Tensor& g_candidate_buffer = workspace[0];
+  const at::Tensor& cnt_lo = workspace[1];
+  const at::Tensor& cnt_hi = workspace[2];
+  const at::Tensor& ovf = workspace[3];
+  const at::Tensor& arrival = workspace[4];
+  const at::Tensor& fallback = workspace[5];
+  const at::Tensor& dbg = workspace[6];
+  const at::Tensor& scratch = workspace[7];
+  const at::Tensor& trace = workspace[8];
+  const at::Tensor& g_cursor = workspace[9];
+  const at::Tensor& goff = workspace[10];
+  const at::Tensor& gtotal = workspace[11];
+  const at::Tensor& mhist = workspace[12];
+  const at::Tensor& mctl = workspace[13];
+  const at::Tensor& gout_pos = workspace[14];
+  const at::Tensor& gtie_pos = workspace[15];
+
+  (void)cnt_hi; (void)arrival; (void)trace; (void)g_cursor;
   const int L = static_cast<int>(scores.size(1));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  std::vector<at::Tensor> hist_ws{
-      g_candidate_buffer, cnt_lo, cnt_hi, ovf, arrival, fallback, dbg, scratch,
-      trace, g_cursor, goff, gtotal, mhist, mctl, gout_pos, gtie_pos,
-  };
-  run_hist_radix(scores, out, hist_ws, 0, 1, 1, K, num_cta, cap, sample_step, block);
+  run_hist_radix(scores, out, workspace, 0, 1, 1, K, num_cta, cap, sample_step, block);
+
   cudaError_t err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "hist phase1 launch: ", cudaGetErrorString(err));
 
@@ -3575,38 +3631,69 @@ void run_cluster_radix(
   const auto fbptr = fallback.data_ptr<int>();
 
   if (refine_ctas == 1) {
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(1, 1, 1);
+    cfg.blockDim = dim3(1024, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute at[1] = {};
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    err = cudaLaunchKernelEx(
+        &cfg, topk_kernel_cluster_radix_refine<1>,
+        sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
+        outptr, fbptr, (int)K, (int)num_cta, (int)cap);
+#else
     topk_kernel_cluster_radix_refine<1><<<1, 1024, 0, stream>>>(
         sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
         outptr, fbptr, (int)K, (int)num_cta, (int)cap);
     err = cudaGetLastError();
+#endif
   } else if (refine_ctas == 4) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(4, 1, 1);
     cfg.blockDim = dim3(1024, 1, 1);
     cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
-    cudaLaunchAttribute at[1];
+    cudaLaunchAttribute at[2] = {};
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim = {4, 1, 1};
+    int num_attrs = 1;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    num_attrs = 2;
+#endif
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = num_attrs;
     err = cudaLaunchKernelEx(
         &cfg, topk_kernel_cluster_radix_refine<4>,
         sptr, cptr, optr, scr, goptr, gtptr, mhptr, mcptr, gpptr, tgptr,
         outptr, fbptr, (int)K, (int)num_cta, (int)cap);
   } else if (refine_ctas == 8) {
+#if !TOPK_CLUSTER_PDL
     cudaMemsetAsync(gpptr, 0, sizeof(int), stream);
     cudaMemsetAsync(tgptr, 0, sizeof(int), stream);
+#endif
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(8, 1, 1);
     cfg.blockDim = dim3(1024, 1, 1);
     cfg.dynamicSmemBytes = 0;
     cfg.stream = stream;
-    cudaLaunchAttribute at[1];
+    cudaLaunchAttribute at[2] = {};
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim = {8, 1, 1};
+    int num_attrs = 1;
+#if TOPK_CLUSTER_PDL && CUDART_VERSION >= 12000
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    num_attrs = 2;
+#endif
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = num_attrs;
     err = cudaLaunchKernelEx(
         &cfg, topk_kernel_cluster_radix_noc<8>,
         sptr, cptr, optr, gpptr, tgptr, outptr, fbptr,
@@ -3620,13 +3707,21 @@ void run_cluster_radix(
 }
 
 }  // namespace topk_hist_radix
+#endif  // !defined(__HIP_PLATFORM_AMD__)
+
+enum class TopKBackend : int {
+  Default = 0,
+  SampledHeadDistRadix = 1,
+  SampledHeadDepLaunchDistRadix = 2,  // PDL pending; currently two sequential launches
+  ClusterDistRadix = 3,
+};
 
 // Single public entry point.  `workspace` is the caller-owned global-HBM
-// scratch list; its layout depends on the mode:
-//   0: default/fallback / native small-k (workspace unused)
-//   1: histogram/radix          (10 tensors)
-//   2: histogram/radix + refine (16 tensors)
-//   3: sampled multi-cluster    (9 tensors)
+// scratch list; its layout depends on the backend:
+//   TopKBackend::Default                       
+//   TopKBackend::SampledHeadDistRadix          (16 tensors)
+//   TopKBackend::SampledHeadDepLaunchDistRadix (16 tensors)
+//   TopKBackend::ClusterDistRadix              ( 9 tensors)
 bool fast_topk_interface(
     const at::Tensor& score,
     at::Tensor& indices,
@@ -3646,51 +3741,48 @@ bool fast_topk_interface(
     int64_t block,
     int64_t stride,
     int64_t margin,
-    std::vector<at::Tensor> workspace) {
+    const std::vector<at::Tensor>& workspace) {
   CHECK_CUDA(score);
   CHECK_CUDA(indices);
 
-  if (backend == 0) {
+  const TopKBackend backend_kind = static_cast<TopKBackend>(backend);
+  if (backend_kind == TopKBackend::Default) {
     return fast_topk_default_impl(score, indices, values_opt, lengths,
                                  row_starts_opt, sort_output, small_k_fb);
   }
 
+#if !defined(__HIP_PLATFORM_AMD__)
   const int K = static_cast<int>(indices.size(1));
-  if (backend == 1) {
-    TORCH_CHECK(workspace.size() >= 16,
-                "fast_topk hist/radix workspace needs at least 16 tensors");
-    topk_hist_radix::run_hist_radix(
-        score, indices, workspace,
-        diagnostics, phase, split_kv, K, num_cta, candidate_cap, sample_step, block);
-    return false;
+  switch (backend_kind) {
+    case TopKBackend::SampledHeadDistRadix:
+      TORCH_CHECK(workspace.size() >= 16,
+                  "fast_topk hist/radix workspace needs at least 16 tensors");
+      topk_hist_radix::run_hist_radix(
+          score, indices, workspace,
+          diagnostics, phase, split_kv, K, num_cta, candidate_cap, sample_step, block);
+      return false;
+    case TopKBackend::SampledHeadDepLaunchDistRadix:
+      TORCH_CHECK(workspace.size() >= 16,
+                  "fast_topk cluster/radix workspace needs at least 16 tensors");
+      topk_hist_radix::run_cluster_radix(
+          score, indices, workspace,
+          K, num_cta, candidate_cap, sample_step, block, refine_cta_count);
+      return false;
+    case TopKBackend::ClusterDistRadix:
+      TORCH_CHECK(workspace.size() >= 9,
+                  "fast_topk sampled workspace needs at least 9 tensors");
+      fast_topk_v3_multi_cluster_interface(
+          score, indices, workspace,
+          K, split_kv, num_cta, candidate_cap, stride, margin);
+      return false;
+    case TopKBackend::Default:
+      break;
+    default:
+      TORCH_CHECK(false, "fast_topk backend must be 0..3");
   }
-
-  if (backend == 2) {
-    TORCH_CHECK(workspace.size() >= 16,
-                "fast_topk cluster/radix workspace needs at least 16 tensors");
-    topk_hist_radix::run_cluster_radix(
-        score, indices,
-        workspace[0], workspace[1], workspace[2], workspace[3],
-        workspace[4], workspace[5], workspace[6], workspace[7],
-        workspace[8], workspace[9], workspace[10], workspace[11],
-        workspace[12], workspace[13], workspace[14], workspace[15],
-        K, num_cta, candidate_cap, sample_step, block, refine_cta_count);
-    return false;
-  }
-
-  if (backend == 3) {
-    TORCH_CHECK(workspace.size() >= 9,
-                "fast_topk sampled workspace needs at least 9 tensors");
-    fast_topk_v3_multi_cluster_interface(
-        score, indices,
-        workspace[0], workspace[1], workspace[2], workspace[3],
-        workspace[4], workspace[5], workspace[6], workspace[7],
-        workspace[8],
-        K, split_kv, num_cta, candidate_cap, stride, margin);
-    return false;
-  }
-
-  TORCH_CHECK(false, "fast_topk backend must be 0..3");
+#else
+  TORCH_CHECK(false, "fast_topk backend 1..3 is CUDA-only");
+#endif
   return false;
 }
 
