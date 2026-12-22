@@ -89,7 +89,7 @@ Let $C$ be the candidates above the sampled threshold. If
 $K \le |C| \le C_{\text{cap}}$, then tau <= the K-th largest key, so $C$ 
 contains the top-$K$ and radix select from $C$ is exact. 
 
-In the case that $ d=\(key >> 8\) - tau_hi24 >= 255 $, our generic few-pass
+In the case that $d=(key >> 8) - tau\_hi24 >= 255$, our generic few-pass
 select over $C$ will take over and handle the case, which is still exact. 
 
 ## Main Result
