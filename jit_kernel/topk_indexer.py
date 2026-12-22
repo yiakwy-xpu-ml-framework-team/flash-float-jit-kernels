@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+from enum import IntEnum
 from pathlib import Path
 from typing import Optional
 
@@ -11,6 +12,13 @@ import torch
 from jit_kernel.utils import KERNEL_PATH
 
 _IS_HIP = torch.version.hip is not None
+
+
+class TopKBackend(IntEnum):
+    DEFAULT = 0
+    SAMPLED_HEAD_DIST_RADIX = 1
+    SAMPLED_HEAD_DEP_LAUNCH_DIST_RADIX = 2
+    CLUSTER_DIST_RADIX = 3
 
 
 def _cuda_arch_code() -> str:
@@ -48,6 +56,10 @@ def _source_hash_flags() -> list[str]:
 
 # Switch with FLASH_FLOAT_TOPK_USE_TVM_FFI=1.
 USE_TVM_FFI = os.environ.get("FLASH_FLOAT_TOPK_USE_TVM_FFI", "1") == "1"
+# True only when the loaded module actually exposes the TVM-FFI entry point.
+# On ROCm the TVM-FFI build may fail and fall back to the torch extension,
+# whose fast_topk() takes a different argument list.
+_USING_TVM_FFI = False
 
 _SOURCE = str(KERNEL_PATH / "csrc" / "topk_indexer/topk_indexer_radix.cu")
 
@@ -86,10 +98,17 @@ _CAND_FLAGS = []
 _cand = os.environ.get("FLASH_FLOAT_TOPK_MAX_CANDIDATES")
 if _cand:
     _CAND_FLAGS = [f"-DTOPK_MAX_CANDIDATES={int(_cand)}"]
-elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9:
+elif (
+    not _IS_HIP
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability()[0] >= 9
+):
     # Hopper opt-in smem is ~227 KiB (8192 candidates).  GB10 exposes only
     # ~99 KiB, so cap candidates to fit 2 * N * (float + index) <= opt-in.
-    smem = int(torch.cuda.get_device_properties(0).shared_memory_per_block_optin)
+    props = torch.cuda.get_device_properties(0)
+    smem = int(
+        getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    )
     fit = max(2048, (smem - 1024) // 16)
     if fit < 8192:
         _CAND_FLAGS = [f"-DTOPK_MAX_CANDIDATES={min(4096, fit)}"]
@@ -258,6 +277,7 @@ def _tvm_ffi_flags():
 
 @functools.cache
 def _jit_fast_topk_v3_module():
+    global _USING_TVM_FFI
     if USE_TVM_FFI:
         from tvm_ffi.cpp import load_inline
 
@@ -280,16 +300,19 @@ def _jit_fast_topk_v3_module():
                 ldflags = [f"-L{CUDA_HOME}/lib", f"-L{CUDA_HOME}/lib64"] + ldflags
 
         try:
-            return load_inline(
+            module = load_inline(
                 name=f"topk_indexer_radix_tvmffi_noc{_HIST_NOC}_red{_HEAD_REDUCE_ALLGATHER}_s{_SAMPLE_TOPK}_b{_MULTI_CLUSTER_BINS}_{_SOURCE_HASH_TAG}{_V2_SAMPLE_TAG}",
                 cuda_sources=[source],
                 functions=[],  # entry point self-exported via TVM_FFI_DLL_EXPORT_TYPED_FUNC
                 extra_cuda_cflags=_tvm_ffi_flags() + ["-DUSE_TVM_FFI"],
                 extra_ldflags=ldflags,
             )
+            _USING_TVM_FFI = True
+            return module
         except Exception as exc:  # pragma: no cover - depends on the host
             if not _IS_HIP:
                 raise
+            _USING_TVM_FFI = False
             import warnings
 
             warnings.warn(
@@ -538,8 +561,8 @@ def _fast_topk_v3_multi_cluster(
                        int(split_kv), int(cap))
     module.fast_topk(
         score, topk_indices, None, lengths, None, False, False,
-        3, 0, 0, int(split_kv), 0, num_clusters, int(cap), 0, 0,
-        int(stride), int(margin), _multi_cluster_ws_list(ws),
+        TopKBackend.CLUSTER_DIST_RADIX, 0, 0, int(split_kv), 0, num_clusters,
+        int(cap), 0, 0, int(stride), int(margin), _multi_cluster_ws_list(ws),
     )
     clusters = num_clusters if B <= num_clusters else B
     if validate:
@@ -666,8 +689,9 @@ def _fast_topk_hist_radix(
     ws = _hist_radix_workspace(score.device, stream, num_cta, int(cap), rows=B)
     module.fast_topk(
         score, topk_indices, None, lengths, None, False, False,
-        1, int(diagnostics), int(phase), int(split_kv), 0, num_cta, int(cap),
-        sample_step, int(block), 0, 0, _hist_radix_ws_list(ws),
+        TopKBackend.SAMPLED_HEAD_DIST_RADIX, int(diagnostics), int(phase),
+        int(split_kv), 0, num_cta, int(cap), sample_step, int(block), 0, 0,
+        _hist_radix_ws_list(ws),
     )
     if validate and int(ws["fallback"][0]):
         ws["fallback"].zero_()
@@ -732,8 +756,9 @@ def _fast_topk_cluster_radix(
     ws = _hist_radix_workspace(score.device, stream, nc_val, int(cap))
     module.fast_topk(
         score, topk_indices, None, lengths, None, False, False,
-        2, 0, 0, 0, int(refine_ctas), nc_val, int(cap), sample_step, int(block),
-        0, 0, _hist_radix_ws_list(ws),
+        TopKBackend.SAMPLED_HEAD_DEP_LAUNCH_DIST_RADIX, 0, 0, 0,
+        int(refine_ctas), nc_val, int(cap), sample_step, int(block), 0, 0,
+        _hist_radix_ws_list(ws),
     )
     if validate and int(ws["fallback"][0]):
         ws["fallback"].zero_()
@@ -780,7 +805,7 @@ def _launch_default(score, topk_indices, lengths, row_starts, sorted, values,
     Returns True only when the native small-k kernel wrote the output.
     """
     module = _jit_fast_topk_v3_module()
-    if USE_TVM_FFI:
+    if _USING_TVM_FFI:
         rs = row_starts if row_starts is not None else _empty_tensor(torch.int32, score.device)
         values_arg = values if values is not None else _empty_tensor(torch.float32, score.device)
         return bool(module.fast_topk(
@@ -791,7 +816,7 @@ def _launch_default(score, topk_indices, lengths, row_starts, sorted, values,
     return bool(module.fast_topk(
         score, topk_indices, values, lengths, row_starts,
         bool(sorted), bool(small_k_fb),
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [],
+        TopKBackend.DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [],
     ))
 
 
